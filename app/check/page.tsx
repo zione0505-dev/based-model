@@ -1,18 +1,33 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import FileDropZone from "@/components/FileDropZone";
-import { startCheck, type StartCheckResult } from "@/lib/client/api";
+import CheckProgress, { type SectionState } from "@/components/CheckProgress";
+import {
+  checkSection,
+  clearLecture as clearSavedLecture,
+  errorKindOf,
+  getStartHref,
+  isLoggedIn,
+  loadLecture,
+  saveCheckResult,
+  saveLecture,
+  startCheck,
+  type SavedLecture,
+  type SectionInfo,
+} from "@/lib/client/api";
 // A의 extractPages가 나오면 이 한 줄만 "@/lib/client/extractPages"로 바꾼다.
 import { extractPages } from "@/lib/client/extractPages.mock";
-
-type ExtractResult = Awaited<ReturnType<typeof extractPages>>;
+import type { CheckResult, Issue } from "@/shared/types";
 
 const SUMMARY_EXTS = [".docx", ".pdf", ".txt"];
 const LECTURE_EXTS = [".pdf"];
 // 원본 파일은 서버로 보내지 않고 브라우저에서 글자만 뽑으므로 넉넉하게 둔다.
 const SUMMARY_MAX_MB = 20;
 const SUMMARY_MAX_BYTES = SUMMARY_MAX_MB * 1024 * 1024;
+/** 동시에 검사할 단원 수 */
+const CONCURRENCY = 2;
 
 // 사용자 탓이 아니라 서비스가 아직 받을 수 있는 범위를 알려 주는 투로 쓴다.
 const MSG = {
@@ -26,24 +41,38 @@ const MSG = {
   other: "이 파일은 읽어 오지 못했어요. 다른 파일로 한 번 더 올려 주시겠어요?",
 };
 
+// 강의록은 읽은 글자만 들고 있는다. (File이 아니어야 새로고침 뒤에도 복원할 수 있다)
 type LectureState =
   | { kind: "idle" }
-  | { kind: "reading"; file: File; done: number; total: number | null }
-  | { kind: "ready"; file: File; result: ExtractResult }
-  | { kind: "error"; file: File; message: string };
+  | { kind: "reading"; fileName: string; done: number; total: number | null }
+  | { kind: "ready"; lecture: SavedLecture }
+  | { kind: "error"; fileName: string; message: string };
 
 type StartState =
   | { kind: "idle" }
   | { kind: "starting" }
-  | { kind: "started"; result: StartCheckResult }
   | { kind: "error"; message: string };
+
+interface Run {
+  checkId: string;
+  sections: SectionInfo[];
+}
 
 function hasExt(file: File, exts: string[]): boolean {
   const name = file.name.toLowerCase();
   return exts.some((ext) => name.endsWith(ext));
 }
 
+/** 단원 순서대로 이슈를 합쳐 결과 하나로 만든다. */
+function mergeResult(run: Run, issuesBySection: Map<string, Issue[]>): CheckResult {
+  const issues = run.sections.flatMap((s) => issuesBySection.get(s.sectionId) ?? []);
+  const summary = { essential: 0, supplement: 0, optional: 0 };
+  for (const issue of issues) summary[issue.category]++;
+  return { checkId: run.checkId, status: "done", summary, issues };
+}
+
 export default function CheckPage() {
+  const router = useRouter();
   const [summaryFile, setSummaryFile] = useState<File | null>(null);
   const [summaryName, setSummaryName] = useState<string | null>(null);
   const [summaryError, setSummaryError] = useState<string | null>(null);
@@ -51,6 +80,24 @@ export default function CheckPage() {
   const [start, setStart] = useState<StartState>({ kind: "idle" });
   // 강의록을 읽는 도중 다른 파일을 고르면 앞 결과를 버리기 위한 번호
   const readSeq = useRef(0);
+
+  // 진행 화면
+  const [run, setRun] = useState<Run | null>(null);
+  const [states, setStates] = useState<Record<string, SectionState>>({});
+  const issuesRef = useRef(new Map<string, Issue[]>());
+  // 업로드 화면으로 돌아가면 번호를 올려, 늦게 도착한 응답을 버린다.
+  const runSeq = useRef(0);
+  const finishedRef = useRef(false);
+
+  // 업로드 화면으로 다시 와도(뒤로 가기·새로고침) 이미 읽은 강의록 글자를 되살린다.
+  useEffect(() => {
+    const saved = loadLecture();
+    if (saved) {
+      setLecture((current) =>
+        current.kind === "idle" ? { kind: "ready", lecture: saved } : current,
+      );
+    }
+  }, []);
 
   function handleSummary(file: File) {
     setStart({ kind: "idle" });
@@ -81,51 +128,154 @@ export default function CheckPage() {
     // 읽는 중이던 결과가 나중에 도착해도 버리도록 번호를 올린다.
     readSeq.current++;
     setLecture({ kind: "idle" });
+    clearSavedLecture();
   }
 
   async function handleLecture(file: File) {
     setStart({ kind: "idle" });
     const seq = ++readSeq.current;
+    clearSavedLecture();
     if (!hasExt(file, LECTURE_EXTS)) {
-      setLecture({ kind: "error", file, message: MSG.lectureFormat });
+      setLecture({ kind: "error", fileName: file.name, message: MSG.lectureFormat });
       return;
     }
-    setLecture({ kind: "reading", file, done: 0, total: null });
+    setLecture({ kind: "reading", fileName: file.name, done: 0, total: null });
     try {
       const result = await extractPages(file, (done, total) => {
         if (seq === readSeq.current) {
-          setLecture({ kind: "reading", file, done, total });
+          setLecture({ kind: "reading", fileName: file.name, done, total });
         }
       });
       if (seq !== readSeq.current) return;
       if (result.isScanned) {
-        setLecture({ kind: "error", file, message: MSG.scanned });
-      } else {
-        setLecture({ kind: "ready", file, result });
+        setLecture({ kind: "error", fileName: file.name, message: MSG.scanned });
+        return;
       }
+      const saved: SavedLecture = {
+        fileName: file.name,
+        pages: result.pages,
+        numPages: result.numPages,
+        totalChars: result.totalChars,
+      };
+      // 저장이 안 돼도(용량 초과) 이번 화면에서는 그대로 쓸 수 있다.
+      saveLecture(saved);
+      setLecture({ kind: "ready", lecture: saved });
     } catch {
       // 암호 걸린 PDF 등 드문 경우도 모두 이 안내로 보여 준다.
       if (seq !== readSeq.current) return;
-      setLecture({ kind: "error", file, message: MSG.other });
+      setLecture({ kind: "error", fileName: file.name, message: MSG.other });
     }
+  }
+
+  async function checkOne(target: Run, sectionId: string, seq: number) {
+    setStates((prev) => ({ ...prev, [sectionId]: { kind: "running" } }));
+    try {
+      const issues = await checkSection(target.checkId, sectionId);
+      if (seq !== runSeq.current) return;
+      issuesRef.current.set(sectionId, issues);
+      setStates((prev) => ({ ...prev, [sectionId]: { kind: "done" } }));
+    } catch (error) {
+      if (seq !== runSeq.current) return;
+      setStates((prev) => ({
+        ...prev,
+        [sectionId]: { kind: "failed", errorKind: errorKindOf(error) },
+      }));
+    }
+  }
+
+  async function runAll(target: Run, seq: number) {
+    const queue = target.sections.map((s) => s.sectionId);
+    async function worker() {
+      while (queue.length > 0 && seq === runSeq.current) {
+        const sectionId = queue.shift()!;
+        await checkOne(target, sectionId, seq);
+      }
+    }
+    await Promise.all(Array.from({ length: CONCURRENCY }, worker));
   }
 
   async function handleStart() {
     if (!summaryFile || lecture.kind !== "ready") return;
+    if (!isLoggedIn()) {
+      router.push(getStartHref());
+      return;
+    }
     setStart({ kind: "starting" });
+    const seq = ++runSeq.current;
     try {
       const result = await startCheck(
         summaryFile,
-        lecture.result.pages,
-        lecture.file.name,
+        lecture.lecture.pages,
+        lecture.lecture.fileName,
       );
-      setStart({ kind: "started", result });
+      if (seq !== runSeq.current) return;
+      const next: Run = { checkId: result.checkId, sections: result.sections };
+      issuesRef.current = new Map();
+      finishedRef.current = false;
+      setStates(
+        Object.fromEntries(
+          result.sections.map((s) => [s.sectionId, { kind: "waiting" } as SectionState]),
+        ),
+      );
+      setRun(next);
+      setStart({ kind: "idle" });
+      void runAll(next, seq);
     } catch (error) {
+      if (seq !== runSeq.current) return;
       setStart({
         kind: "error",
         message: error instanceof Error ? error.message : MSG.other,
       });
     }
+  }
+
+  function handleRetry(sectionId: string) {
+    if (!run) return;
+    void checkOne(run, sectionId, runSeq.current);
+  }
+
+  function handleBack() {
+    runSeq.current++;
+    setRun(null);
+    setStates({});
+    setStart({ kind: "idle" });
+  }
+
+  function finish(target: Run) {
+    if (finishedRef.current) return;
+    finishedRef.current = true;
+    // 결과를 받지 못한 단원 = 실패한 채로 건너뛴 단원
+    const failedSections = target.sections
+      .filter((s) => !issuesRef.current.has(s.sectionId))
+      .map((s) => s.title);
+    saveCheckResult({
+      result: mergeResult(target, issuesRef.current),
+      failedSections,
+    });
+    router.push("/results");
+  }
+
+  // 모든 단원이 ✓가 되면 결과를 합쳐 결과 화면으로 간다.
+  useEffect(() => {
+    if (!run || run.sections.length === 0) return;
+    const allDone = run.sections.every((s) => states[s.sectionId]?.kind === "done");
+    if (allDone) finish(run);
+  });
+
+  if (run) {
+    return (
+      <main className="flex flex-1 flex-col bg-surface text-ink">
+        <div className="page-shell">
+          <CheckProgress
+            sections={run.sections}
+            states={states}
+            onRetry={handleRetry}
+            onBack={handleBack}
+            onSkipFailed={() => finish(run)}
+          />
+        </div>
+      </main>
+    );
   }
 
   let lectureStatus: string | null = null;
@@ -135,7 +285,7 @@ export default function CheckPage() {
         ? "읽는 중…"
         : `읽는 중… ${lecture.done}/${lecture.total}`;
   } else if (lecture.kind === "ready") {
-    lectureStatus = `${lecture.result.numPages}장 · ${lecture.result.totalChars.toLocaleString("ko-KR")}자 읽음`;
+    lectureStatus = `${lecture.lecture.numPages}장 · ${lecture.lecture.totalChars.toLocaleString("ko-KR")}자 읽음`;
   }
 
   const starting = start.kind === "starting";
@@ -171,7 +321,13 @@ export default function CheckPage() {
             label="강의록"
             hint="PDF만"
             accept=".pdf,application/pdf"
-            fileName={lecture.kind === "idle" ? null : lecture.file.name}
+            fileName={
+              lecture.kind === "idle"
+                ? null
+                : lecture.kind === "ready"
+                  ? lecture.lecture.fileName
+                  : lecture.fileName
+            }
             status={lectureStatus}
             error={lecture.kind === "error" ? lecture.message : null}
             ready={lecture.kind === "ready"}
@@ -196,11 +352,6 @@ export default function CheckPage() {
             </p>
           )}
           <div aria-live="polite">
-            {start.kind === "started" && (
-              <p className="break-keep text-small text-muted">
-                검사를 시작했어요 (단원 {start.result.sections.length}개)
-              </p>
-            )}
             {start.kind === "error" && (
               <p role="alert" className="break-keep text-small text-danger">
                 {start.message}

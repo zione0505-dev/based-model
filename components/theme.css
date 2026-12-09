@@ -25,9 +25,9 @@
   --color-danger: #dc2626; /* 오류 문구·오류 테두리 */
 
   /* 강조색: 중요도 구분에만 쓴다 (결과 화면) */
-  --color-essential: #dc2626; /* 꼭 필요 */
-  --color-supplement: #d97706; /* 보충 */
-  --color-optional: #2563eb; /* 참고 */
+  --color-essential: #dc2626; /* 빠졌어요 */
+  --color-supplement: #d97706; /* 보충하면 좋아요 */
+  --color-optional: #71717a; /* 이건 뺐네요 (회색) */
 
   /* ---- 글자 크기 (줄 간격 포함) ---------------------------------------- */
   --text-*: initial;
@@ -65,6 +65,8 @@
   /* ---- 크기 ------------------------------------------------------------ */
   --spacing-control: 3rem; /* 버튼 높이 */
   --spacing-control-w: 11rem; /* 넓은 화면 버튼 폭 */
+  --spacing-control-sm: 2.25rem; /* 작은 버튼 높이 (단원 다시 검사) */
+  --spacing-progress: 0.5rem; /* 진행 막대 높이 */
   --spacing-badge: 1.75rem; /* 사용 순서 번호 원 */
   --spacing-icon-button: 2rem; /* 아이콘 버튼 */
   --spacing-icon: 1.5rem; /* 아이콘 */
@@ -90,4 +92,9 @@
 /* 보조 버튼 (흰 바탕, 회색 테두리) */
 @utility btn-secondary {
   @apply flex h-control items-center justify-center rounded-card border border-line-strong bg-surface px-control-x text-body font-semibold text-ink transition-colors hover:bg-surface-hover sm:w-control-w;
+}
+
+/* 작은 보조 버튼 (목록 안 "이 단원 다시 검사" 등) */
+@utility btn-small {
+  @apply flex h-control-sm shrink-0 items-center justify-center rounded-card border border-line-strong bg-surface px-stack text-small font-semibold text-ink transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:text-subtle;
 }
