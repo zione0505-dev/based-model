@@ -1,27 +1,15 @@
-// 하루 검사 횟수와 목차 수 제한. 담당: C 이유경 (팀 합의 2026-12-10)
+// 목차 수·호출 횟수 제한. 담당: C 이유경 (팀 합의 2026-12-10)
+// 하루 5회·단원당 3번·24시간 만료는 DB 함수(supabase/migrations)가 판단한다. 여기 값은 안내 문구용이며 SQL과 같아야 한다.
 
-/** 사용자별 하루 검사 횟수 (한국 시간 자정 기준, checkId 발급 수로 센다) */
-export const DAILY_CHECK_LIMIT = 5;
-
-/** 검사 한 번의 최대 목차 수 (shared/sections.ts의 MAX_SECTIONS와 같아야 한다) */
+/** 검사 한 번의 최대 목차 수 (shared/sections.ts의 MAX_SECTIONS, SQL start_check와 같아야 한다) */
 export const MAX_SECTION_COUNT = 30;
+
+/** 단원 하나당 /api/check 최대 호출 수, 재시도 포함 (SQL use_check_section의 c_max_calls) */
+export const MAX_SECTION_CALLS = 3;
+
+/** checkId 유효 시간 (SQL use_check_section의 c_ttl) */
+export const CHECK_TTL_HOURS = 24;
 
 export function isValidSectionCount(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= MAX_SECTION_COUNT;
-}
-
-/**
- * UNLIMITED_EMAILS(쉼표 구분)에 있는 이메일이면 true. 대소문자·앞뒤 공백은 무시한다.
- * 팀원 테스트용. 서버 환경변수라 브라우저에서는 알 수 없다.
- */
-export function isUnlimitedEmail(
-  email: string | null | undefined,
-  list: string | undefined = process.env.UNLIMITED_EMAILS,
-): boolean {
-  if (!email || !list) return false;
-  const target = email.trim().toLowerCase();
-  return list
-    .split(",")
-    .map((e) => e.trim().toLowerCase())
-    .some((e) => e !== "" && e === target);
 }

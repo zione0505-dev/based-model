@@ -13,9 +13,9 @@ export interface CheckStartRequest {
 
 export interface CheckStartResponse {
   checkId: string;
-  /** 오늘 남은 횟수. 무제한 사용자는 null */
+  /** 오늘 남은 횟수. 무제한 사용자(unlimited_users)는 null */
   remaining: number | null;
-  /** 하루 한도(5). 무제한 사용자는 null */
+  /** 하루 한도(5). 무제한 사용자(unlimited_users)는 null */
   limit: number | null;
 }
 

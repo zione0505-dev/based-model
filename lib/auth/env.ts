@@ -22,10 +22,3 @@ export function hasSupabaseEnv(): boolean {
   return Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY);
 }
 
-/**
- * 서버 전용 Supabase secret key (sb_secret_…). RLS를 건너뛰므로 서버 코드에서만 읽는다.
- * NEXT_PUBLIC_를 붙이지 않는다 (붙이면 브라우저 번들에 들어간다). 없으면 null.
- */
-export function getSupabaseSecretKey(): string | null {
-  return process.env.SUPABASE_SECRET_KEY || null;
-}
