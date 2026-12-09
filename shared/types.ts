@@ -4,6 +4,30 @@ export type Category = "essential" | "supplement" | "optional";
 
 export type CheckStatus = "done" | "failed";
 
+// ---- POST /api/check/start (검사 시작, checkId 발급) ----
+
+export interface CheckStartRequest {
+  /** 이번 검사의 목차 수 (1~30) */
+  sectionCount: number;
+}
+
+export interface CheckStartResponse {
+  checkId: string;
+  /** 오늘 남은 횟수. 무제한 사용자는 null */
+  remaining: number | null;
+  /** 하루 한도(5). 무제한 사용자는 null */
+  limit: number | null;
+}
+
+/** 하루 한도를 넘었을 때 429 body */
+export interface DailyLimitError {
+  error: string;
+  code: "daily_limit";
+  remaining: 0;
+  /** 다음 한국 시간 자정 (ISO 8601, UTC 표기) */
+  resetAt: string;
+}
+
 // ---- POST /api/check 요청 (목차 하나, 텍스트만. 원본 파일은 보내지 않는다) ----
 
 export type NoteFormat = "docx" | "pdf" | "txt";
@@ -21,7 +45,7 @@ export interface LecturePage {
 }
 
 export interface CheckRequest {
-  /** 브라우저가 검사 시작 시 한 번 만든다. 모든 목차 호출에 같은 값 */
+  /** POST /api/check/start가 발급한다. 모든 목차 호출에 같은 값 */
   checkId: string;
   section: { id: string; title: string };
   /** 정리본 전체 목차 목록(문서 순서). 같은 검사의 모든 호출에서 같아야 한다(프롬프트 캐싱) */
