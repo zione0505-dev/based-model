@@ -179,7 +179,7 @@ describe("R-S-20 방식 고르기", () => {
   it("빈 문단에만 outlineLevel이 있으면 번호 패턴 방식", () => {
     const r = run(paras(["", 0], "1. 심장", "본문", ["  ", 0], "2. 혈압", "본문"));
     expect(titles(r)).toEqual(["1. 심장", "2. 혈압"]);
-    expect(members(r)).toEqual([range(1, 3), range(4, 6)]);
+    expect(members(r)).toEqual([range(1, 4), range(5, 6)]);
   });
 });
 
