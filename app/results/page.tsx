@@ -129,7 +129,7 @@ function ResultBody({ saved, demo }: { saved: SavedCheck; demo: boolean }) {
   return (
     <div className="flex flex-col gap-section">
       {failedSections.length > 0 && (
-        <p role="alert" className="break-keep text-small text-danger">
+        <p role="alert" className="break-keep text-small text-danger wrap-anywhere">
           검사하지 못한 단원: {failedSections.join(", ")}
         </p>
       )}
@@ -151,7 +151,7 @@ function ResultBody({ saved, demo }: { saved: SavedCheck; demo: boolean }) {
                     aria-pressed={pressed}
                     disabled={counts[category] === 0}
                     onClick={() => setFilter(pressed ? null : category)}
-                    className={`flex h-control-sm items-center rounded-full border px-stack text-small font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${CATEGORY_TEXT[category]} ${pressed ? "border-current bg-surface-hover" : "border-line-strong bg-surface hover:bg-surface-hover"}`}
+                    className={`flex min-h-control-sm items-center rounded-full border px-stack text-small font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${CATEGORY_TEXT[category]} ${pressed ? "border-current bg-surface-hover" : "border-line-strong bg-surface hover:bg-surface-hover"}`}
                   >
                     {CATEGORY_LABEL[category]} {counts[category]}
                   </button>
@@ -168,7 +168,7 @@ function ResultBody({ saved, demo }: { saved: SavedCheck; demo: boolean }) {
           <div className="flex flex-col gap-section">
             {groups.map((group) => (
               <section key={group.section} className="flex flex-col gap-stack">
-                <h2 className="break-keep text-lead font-bold">{group.section}</h2>
+                <h2 className="break-keep text-lead font-bold wrap-anywhere">{group.section}</h2>
                 <div className="flex flex-col gap-item">
                   {group.issues.map((issue) => (
                     <IssueCard

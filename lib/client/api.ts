@@ -43,6 +43,28 @@ export async function isLoggedIn(): Promise<boolean> {
   }
 }
 
+export interface LoginAccount {
+  /** 로그인한 이메일. mock에서 실제 세션이 없으면 null */
+  email: string | null;
+  /** 실제 Supabase 세션이 있어 로그아웃할 수 있는지 (mock의 가짜 로그인은 false) */
+  canLogout: boolean;
+}
+
+/**
+ * 로그인한 사람의 표시용 정보. 로그인 여부 자체는 isLoggedIn()으로 확인하고,
+ * 로그인했을 때 화면에 보여 줄 이메일을 여기서 받는다.
+ */
+export async function getLoginAccount(): Promise<LoginAccount> {
+  if (!hasSupabaseEnv()) return { email: null, canLogout: false };
+  try {
+    const { data } = await createSupabaseBrowserClient().auth.getSession();
+    const user = data.session?.user;
+    return user ? { email: user.email ?? null, canLogout: true } : { email: null, canLogout: false };
+  } catch {
+    return { email: null, canLogout: false };
+  }
+}
+
 /** "검사 시작"이 보낼 주소. 로그인했으면 /check, 아니면 로그인 화면(돌아올 곳 /check). */
 export async function getStartHref(): Promise<string> {
   return (await isLoggedIn()) ? "/check" : loginHref("/check");

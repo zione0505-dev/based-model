@@ -1,4 +1,5 @@
 import Link from "next/link";
+import LoginStatus from "@/components/LoginStatus";
 import StartLink from "@/components/StartLink";
 
 const STEPS = [
@@ -10,6 +11,9 @@ const STEPS = [
 export default function Home() {
   return (
     <main className="flex flex-1 flex-col bg-surface text-ink">
+      <header className="mx-auto flex w-full max-w-page justify-end px-page-x pt-stack">
+        <LoginStatus />
+      </header>
       <div className="page-shell gap-section">
         <section className="flex flex-col gap-stack">
           <h1 className="flex flex-col gap-tight">

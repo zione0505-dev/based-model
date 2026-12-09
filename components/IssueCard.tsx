@@ -62,7 +62,9 @@ export default function IssueCard({ issue, rating, onRate, rateError }: IssueCar
       </div>
 
       {issue.suggestedText !== null && (
-        <div className="flex flex-col gap-tight rounded-card bg-surface-hover p-item">
+        <div
+          className={`flex flex-col gap-tight rounded-card p-item ${excluded ? "bg-surface" : "bg-surface-hover"}`}
+        >
           <span className="text-caption font-semibold text-subtle">추가 제안</span>
           <p className="break-keep text-small wrap-anywhere">{issue.suggestedText}</p>
         </div>
@@ -106,7 +108,7 @@ export default function IssueCard({ issue, rating, onRate, rateError }: IssueCar
                     type="button"
                     aria-pressed={pressed}
                     onClick={() => onRate(value)}
-                    className={`flex h-control-sm shrink-0 items-center justify-center rounded-card border px-stack text-small font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ink focus-visible:ring-offset-2 ${pressed ? "border-ink bg-ink text-on-ink hover:bg-ink-hover" : "border-line-strong bg-surface text-ink hover:bg-surface-hover"}`}
+                    className={`flex min-h-control-sm shrink-0 items-center justify-center rounded-card border px-stack text-small font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ink focus-visible:ring-offset-2 ${pressed ? "border-ink bg-ink text-on-ink hover:bg-ink-hover" : "border-line-strong bg-surface text-ink hover:bg-surface-hover"}`}
                   >
                     {RATING_LABEL[value]}
                   </button>

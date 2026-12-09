@@ -111,7 +111,7 @@ export default function CheckProgress({
               className={`flex flex-col gap-tight p-stack ${index > 0 ? "border-t border-line" : ""}`}
             >
               <div className="flex items-start justify-between gap-item">
-                <span className="min-w-0 break-keep text-body">
+                <span className="min-w-0 break-keep text-body wrap-anywhere">
                   <span className="text-subtle">{index + 1}. </span>
                   {section.title}
                 </span>
@@ -139,7 +139,7 @@ export default function CheckProgress({
       {!authExpired && (
         <div className="flex flex-col gap-item sm:flex-row">
           {allFinished && failedCount > 0 && doneCount > 0 && (
-            <button type="button" onClick={onSkipFailed} className="btn-primary sm:w-auto">
+            <button type="button" onClick={onSkipFailed} className="btn-primary">
               실패한 단원 빼고 결과 보기
             </button>
           )}
