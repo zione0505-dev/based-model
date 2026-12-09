@@ -64,7 +64,7 @@ export interface CheckResult {
   issues: Issue[];
 }
 
-/** POST /api/save 요청. 서버는 sourceQuote를 200자 이내로 잘라 저장한다 */
+/** POST /api/save 요청. 서버는 sourceQuote·targetText를 200자 이내로 잘라 저장한다. user_id는 세션에서 정한다 */
 export interface SaveRequest {
   checkId: string;
   issues: Issue[];

@@ -8,7 +8,7 @@
 |---|---|
 | A 강지원 (검사 엔진) | `lib/checker`, `app/api/check` |
 | B 김민서 (화면) | `app/check`, `app/results`, `components` |
-| C 이유경 (데이터·출력·배포) | `lib/db`, `lib/export`, `app/api/{save,export,feedback,rating}` |
+| C 이유경 (데이터·출력·배포·로그인) | `lib/db`, `lib/export`, `app/api/{save,export,feedback,rating}`, 로그인(Supabase Auth 이메일 OTP) |
 | 공동 (변경 시 합의) | `shared`, `tests`, `docs` — 단 `shared/` 추출·문단 ID 함수는 A |
 
 ## 명령어
