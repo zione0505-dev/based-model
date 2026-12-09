@@ -22,7 +22,14 @@ if (!auth.ok) return auth.response;
 | 오류 | 상태 코드 | 비고 |
 |---|---|---|
 | 로그인 안 함 | 401 | `auth.response`를 그대로 반환 |
+| `CheckInputError` (`CHECK_INPUT_INVALID`) | 400 | 제안 |
+| `ClaudeRefusalError` (`CLAUDE_REFUSED`) | 422 | 제안 (재시도 없음, `docs/specs/claude-client.md`와 같음) |
 | `ClaudeOutputParseError` (`CLAUDE_OUTPUT_INVALID`, 파싱 실패) | 502 | 확정 |
+| `ClaudeTruncatedError` (`CLAUDE_TRUNCATED`) | 502 | 제안 |
+| `ClaudeTimeoutError` (`CLAUDE_TIMEOUT`) | 504 | 제안 |
+| `ClaudeConfigError` (`CLAUDE_CONFIG_INVALID`) | 500 | 제안 |
+
+- **오류 body**: `{ "error": string, "code": string }`. `code`는 위 오류 클래스의 `code` 값이다(제안). 화면 처리는 `docs/api-contract.md` "검사 흐름" 4절.
 
 - **Vercel `maxDuration`**: 목차 하나는 최대 240초(`SECTION_DEADLINE_MS`) + 여유다. `maxDuration` 300초를 제안한다(Vercel 요금제 상한은 C가 확인). (`docs/specs/check-claude.md` R-C1-27)
 
@@ -30,7 +37,7 @@ if (!auth.ok) return auth.response;
 
 ### 발급: `POST /api/check/start` (C 담당)
 - 요청 `{ sectionCount }`를 받아 서버가 `checkId`를 발급한다.
-- 하루 5회까지 허용한다. 하루는 한국 시간 자정 기준이다.
+- 하루 5회까지 허용한다. 하루는 한국 시간 자정 기준이다. 넘으면 `429`로 거절한다(C 확정 대기). `/api/check`는 `429`를 쓰지 않는다.
 - 목차가 30개를 넘으면 거절한다.
 - 팀원은 `UNLIMITED_EMAILS` 환경변수로 횟수 제한에서 제외한다.
 
