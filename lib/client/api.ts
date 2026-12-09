@@ -21,11 +21,59 @@ export function isLoggedIn(): boolean {
 }
 
 /** 로그인 화면 경로. C가 로그인 화면을 만들면 그 경로로 바꾼다. */
-const LOGIN_PATH = "/login?next=/check";
+const LOGIN_BASE = "/login";
+/** 로그인 뒤 돌아갈 주소를 기억해 두는 sessionStorage 키 */
+const RETURN_KEY = "based-model:return-to";
 
 /** "검사 시작" 버튼이 보낼 주소. 로그인했으면 /check, 아니면 로그인 화면. */
 export function getStartHref(): string {
-  return isLoggedIn() ? "/check" : LOGIN_PATH;
+  return isLoggedIn() ? "/check" : loginHref("/check");
+}
+
+/** 로그인 화면 주소. 로그인 뒤 돌아갈 곳을 ?next=로 붙인다. */
+export function loginHref(returnTo: string): string {
+  return `${LOGIN_BASE}?next=${encodeURIComponent(safeReturnPath(returnTo))}`;
+}
+
+/** 같은 사이트 안 경로만 허용한다. 다른 사이트(//…)나 로그인 화면 자체는 첫 화면으로 바꾼다. */
+function safeReturnPath(path: string | null | undefined): string {
+  if (!path || !path.startsWith("/") || path.startsWith("//") || path.startsWith("/\\")) {
+    return "/";
+  }
+  if (path === LOGIN_BASE || path.startsWith(`${LOGIN_BASE}?`) || path.startsWith(`${LOGIN_BASE}/`)) {
+    return "/";
+  }
+  return path;
+}
+
+let redirectingToLogin = false;
+
+/**
+ * 현재 주소(또는 returnTo)를 기억해 두고 로그인 화면으로 보낸다.
+ * 여러 요청이 한꺼번에 401을 받아도 한 번만 옮겨 간다.
+ */
+export function goToLogin(returnTo?: string): void {
+  if (redirectingToLogin) return;
+  redirectingToLogin = true;
+  const path = safeReturnPath(
+    returnTo ?? window.location.pathname + window.location.search,
+  );
+  writeStorage(RETURN_KEY, path);
+  window.location.assign(loginHref(path));
+}
+
+/**
+ * 로그인을 마친 뒤 돌아갈 주소. 로그인 화면(C 담당)에서 쓰도록 둔다.
+ * ?next= 값을 먼저 쓰고, 없으면 기억해 둔 주소, 둘 다 없으면 "/". 한 번 읽으면 지운다.
+ */
+export function takeReturnPath(next?: string | null): string {
+  const saved = readStorage<string>(RETURN_KEY);
+  try {
+    sessionStorage.removeItem(RETURN_KEY);
+  } catch {
+    // 저장소를 못 쓰는 환경이면 지울 것도 없다.
+  }
+  return safeReturnPath(next ?? saved);
 }
 
 // ---------------------------------------------------------------------------
@@ -56,6 +104,7 @@ export type CheckErrorKind =
   | "network" // 인터넷 끊김
   | "server" // 서버 500번대
   | "rateLimit" // 사용량 초과 429
+  | "unauthorized" // 로그인이 끝남 401
   | "other";
 
 export class CheckError extends Error {
@@ -98,6 +147,7 @@ async function realStartCheck(
   lectureName: string,
 ): Promise<StartCheckResult> {
   // 정리본을 단원·문단으로 나누는 공통 함수(A 담당, shared/)가 나오면 연결한다.
+  // 서버를 부르게 되면 postJson(…, { on401: "throw" })로 불러 업로드 화면이 안내를 먼저 보여 주게 한다.
   // 단원 id는 그 결과 순서대로 sectionIdAt(0), sectionIdAt(1) … 로 붙인다.
   void summaryFile;
   void pages;
@@ -113,7 +163,8 @@ export async function checkSection(
   const payload = buildSectionPayload(checkId, sectionId);
   if (USE_MOCK) return mockCheckSection(payload);
   // POST /api/check는 단원 문단·강의록 텍스트도 필요하다. startCheck 연결 때 함께 보낸다.
-  // 보낼 때는 payload(checkId, sectionId, outline)를 그대로 본문에 넣는다.
+  // 보낼 때는 payload(checkId, sectionId, outline)를 그대로 본문에 넣고,
+  // 진행 화면이 안내를 먼저 보여 주도록 postJson(…, { on401: "throw" })로 부른다.
   void payload;
   throw notReady("단원 검사");
 }
@@ -196,7 +247,22 @@ export async function sendFeedback(
 /** 요청 하나를 기다리는 최대 시간 */
 const REQUEST_TIMEOUT_MS = 60_000;
 
-async function postJson(url: string, body: unknown): Promise<unknown> {
+interface PostOptions {
+  /**
+   * 401(로그인이 끝남)일 때:
+   *   "redirect" (기본) 현재 주소를 기억하고 바로 로그인 화면으로 보낸다.
+   *   "throw"           보내지 않고 CheckError("unauthorized")만 던진다.
+   *                     화면이 안내를 먼저 보여 준 뒤 goToLogin()을 부른다. (검사 시작·단원 검사)
+   * 어느 쪽이든 오류는 던지므로 부른 쪽의 다음 코드는 실행되지 않는다.
+   */
+  on401?: "redirect" | "throw";
+}
+
+async function postJson(
+  url: string,
+  body: unknown,
+  { on401 = "redirect" }: PostOptions = {},
+): Promise<unknown> {
   let res: Response;
   try {
     res = await fetch(url, {
@@ -211,6 +277,10 @@ async function postJson(url: string, body: unknown): Promise<unknown> {
     }
     // fetch는 연결 자체가 안 되면 TypeError를 던진다.
     throw new CheckError("network", "서버에 연결하지 못했어요.");
+  }
+  if (res.status === 401) {
+    if (on401 === "redirect") goToLogin();
+    throw new CheckError("unauthorized", "로그인이 끝나 다시 로그인해야 해요.");
   }
   const data: unknown = await res.json().catch(() => null);
   if (!res.ok) {

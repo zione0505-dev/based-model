@@ -3,12 +3,16 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import FileDropZone from "@/components/FileDropZone";
-import CheckProgress, { type SectionState } from "@/components/CheckProgress";
+import CheckProgress, {
+  AUTH_EXPIRED_MSG,
+  type SectionState,
+} from "@/components/CheckProgress";
 import {
   checkSection,
   clearLecture as clearSavedLecture,
   errorKindOf,
   getStartHref,
+  goToLogin,
   isLoggedIn,
   loadLecture,
   saveCheckResult,
@@ -28,6 +32,8 @@ const SUMMARY_MAX_MB = 20;
 const SUMMARY_MAX_BYTES = SUMMARY_MAX_MB * 1024 * 1024;
 /** 동시에 검사할 단원 수 */
 const CONCURRENCY = 2;
+/** 401 안내를 읽을 시간을 두고 로그인 화면으로 옮겨 간다. */
+const LOGIN_REDIRECT_DELAY_MS = 2500;
 
 // 사용자 탓이 아니라 서비스가 아직 받을 수 있는 범위를 알려 주는 투로 쓴다.
 const MSG = {
@@ -88,6 +94,38 @@ export default function CheckPage() {
   // 업로드 화면으로 돌아가면 번호를 올려, 늦게 도착한 응답을 버린다.
   const runSeq = useRef(0);
   const finishedRef = useRef(false);
+  // 로그인이 끝나(401) 검사를 멈췄는지
+  const [authExpired, setAuthExpired] = useState(false);
+  const loginTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (loginTimer.current) clearTimeout(loginTimer.current);
+    };
+  }, []);
+
+  /** 안내를 먼저 보여 준 뒤, 지금 주소를 기억하고 로그인 화면으로 보낸다. */
+  function scheduleLogin() {
+    if (loginTimer.current) return;
+    loginTimer.current = setTimeout(() => goToLogin(), LOGIN_REDIRECT_DELAY_MS);
+  }
+
+  /** 검사 중 401: 남은 단원 검사를 멈추고 안내한 뒤 로그인 화면으로 간다. */
+  function handleAuthExpired() {
+    // 번호를 올려 함께 돌던 요청의 응답(또 다른 401 포함)을 모두 버린다.
+    runSeq.current++;
+    setAuthExpired(true);
+    // 돌던 단원은 끝난 것이 아니므로 대기로 되돌린다. (진행 막대는 끝난 수만 센다)
+    setStates((prev) =>
+      Object.fromEntries(
+        Object.entries(prev).map(([id, st]) => [
+          id,
+          st.kind === "running" ? ({ kind: "waiting" } as SectionState) : st,
+        ]),
+      ),
+    );
+    scheduleLogin();
+  }
 
   // 업로드 화면으로 다시 와도(뒤로 가기·새로고침) 이미 읽은 강의록 글자를 되살린다.
   useEffect(() => {
@@ -176,6 +214,10 @@ export default function CheckPage() {
       setStates((prev) => ({ ...prev, [sectionId]: { kind: "done" } }));
     } catch (error) {
       if (seq !== runSeq.current) return;
+      if (errorKindOf(error) === "unauthorized") {
+        handleAuthExpired();
+        return;
+      }
       setStates((prev) => ({
         ...prev,
         [sectionId]: { kind: "failed", errorKind: errorKindOf(error) },
@@ -222,6 +264,11 @@ export default function CheckPage() {
       void runAll(next, seq);
     } catch (error) {
       if (seq !== runSeq.current) return;
+      if (errorKindOf(error) === "unauthorized") {
+        setStart({ kind: "error", message: AUTH_EXPIRED_MSG });
+        scheduleLogin();
+        return;
+      }
       setStart({
         kind: "error",
         message: error instanceof Error ? error.message : MSG.other,
@@ -230,7 +277,7 @@ export default function CheckPage() {
   }
 
   function handleRetry(sectionId: string) {
-    if (!run) return;
+    if (!run || authExpired) return;
     void checkOne(run, sectionId, runSeq.current);
   }
 
@@ -272,6 +319,8 @@ export default function CheckPage() {
             onRetry={handleRetry}
             onBack={handleBack}
             onSkipFailed={() => finish(run)}
+            authExpired={authExpired}
+            onLogin={() => goToLogin()}
           />
         </div>
       </main>

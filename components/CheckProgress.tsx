@@ -16,6 +16,10 @@ interface CheckProgressProps {
   onBack: () => void;
   /** 실패한 단원을 빼고 결과 보기 */
   onSkipFailed: () => void;
+  /** 로그인이 끝나 검사를 멈췄을 때 true. 안내를 보이고 다른 버튼은 숨긴다. */
+  authExpired?: boolean;
+  /** 안내 아래 "지금 로그인하기" 버튼 */
+  onLogin?: () => void;
 }
 
 // 사용자 탓이 아니라 지금 상황과 할 일을 알려 주는 투로 쓴다.
@@ -24,8 +28,12 @@ const ERROR_MSG: Record<CheckErrorKind, string> = {
   network: "인터넷 연결이 끊긴 것 같아요. 연결을 확인하고 다시 검사해 주세요.",
   server: "서버에 문제가 생겨 이 단원을 검사하지 못했어요. 다시 검사해 주세요.",
   rateLimit: "지금 검사 요청이 많아요. 1분쯤 뒤에 다시 검사해 주세요.",
+  unauthorized: "로그인이 끝나 다시 로그인해야 해요.",
   other: "이 단원을 검사하지 못했어요. 다시 검사해 주세요.",
 };
+
+export const AUTH_EXPIRED_MSG =
+  "로그인이 끝나 다시 로그인해야 해요. 잠시 뒤 로그인 화면으로 옮겨 갈게요.";
 
 export default function CheckProgress({
   sections,
@@ -33,6 +41,8 @@ export default function CheckProgress({
   onRetry,
   onBack,
   onSkipFailed,
+  authExpired = false,
+  onLogin,
 }: CheckProgressProps) {
   const total = sections.length;
   let doneCount = 0;
@@ -51,6 +61,7 @@ export default function CheckProgress({
   if (!allFinished) headline = `${finished}/${total} 단원 검사 중`;
   else if (failedCount === 0) headline = `${total}/${total} 단원 검사 완료`;
   else headline = `${total}개 중 ${failedCount}개 단원을 검사하지 못했어요`;
+  if (authExpired) headline = `${finished}/${total} 단원에서 검사를 멈췄어요`;
 
   return (
     <div className="flex flex-col gap-section">
@@ -77,6 +88,18 @@ export default function CheckProgress({
             />
           </div>
         </div>
+        {authExpired && (
+          <div className="flex flex-col gap-item rounded-card border border-danger p-stack">
+            <p role="alert" className="break-keep text-small text-danger">
+              {AUTH_EXPIRED_MSG}
+            </p>
+            {onLogin && (
+              <button type="button" onClick={onLogin} className="btn-small self-start">
+                지금 로그인하기
+              </button>
+            )}
+          </div>
+        )}
       </header>
 
       <ol className="flex flex-col rounded-card border border-line">
@@ -94,7 +117,7 @@ export default function CheckProgress({
                 </span>
                 <StatusLabel state={state} />
               </div>
-              {state.kind === "failed" && (
+              {state.kind === "failed" && !authExpired && (
                 <div className="flex flex-col gap-tight sm:flex-row sm:items-center sm:justify-between sm:gap-item">
                   <p role="alert" className="break-keep text-small text-danger">
                     {ERROR_MSG[state.errorKind]}
@@ -113,16 +136,18 @@ export default function CheckProgress({
         })}
       </ol>
 
-      <div className="flex flex-col gap-item sm:flex-row">
-        {allFinished && failedCount > 0 && doneCount > 0 && (
-          <button type="button" onClick={onSkipFailed} className="btn-primary sm:w-auto">
-            실패한 단원 빼고 결과 보기
+      {!authExpired && (
+        <div className="flex flex-col gap-item sm:flex-row">
+          {allFinished && failedCount > 0 && doneCount > 0 && (
+            <button type="button" onClick={onSkipFailed} className="btn-primary sm:w-auto">
+              실패한 단원 빼고 결과 보기
+            </button>
+          )}
+          <button type="button" onClick={onBack} className="btn-secondary">
+            파일 다시 고르기
           </button>
-        )}
-        <button type="button" onClick={onBack} className="btn-secondary">
-          파일 다시 고르기
-        </button>
-      </div>
+        </div>
+      )}
     </div>
   );
 }
