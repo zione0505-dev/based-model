@@ -426,16 +426,18 @@ class ScriptedClient implements ClaudeClient {
         reject(new Error("ScriptedClient: 준비된 단계가 없습니다"));
         return;
       }
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      options?.signal.addEventListener("abort", () => {
-        if (timer !== undefined) clearTimeout(timer);
-        reject(new Error("[예시] aborted"));
-      });
-      if (step === "hang") return;
-      timer = setTimeout(() => {
+      if (step === "hang") {
+        options?.signal.addEventListener("abort", () => reject(new Error("[예시] aborted")));
+        return;
+      }
+      const timer = setTimeout(() => {
         if (step.error) reject(step.error);
         else resolve({ text: step.text ?? reply([item()]) });
       }, step.afterMs);
+      options?.signal.addEventListener("abort", () => {
+        clearTimeout(timer);
+        reject(new Error("[예시] aborted"));
+      });
     });
   }
 }

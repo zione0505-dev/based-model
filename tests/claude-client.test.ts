@@ -64,7 +64,7 @@ function message(over: Record<string, unknown> = {}): BetaMessage {
 
 /** 받은 요청을 기록하고 미리 정한 응답(또는 오류)을 돌려주는 가짜 SDK */
 function fakeSdk(result: BetaMessage | Error = message()) {
-  const create = vi.fn(async (_params: object, _opts: { timeout: number; signal?: AbortSignal }) => {
+  const create = vi.fn<SdkLike["beta"]["messages"]["create"]>(async () => {
     if (result instanceof Error) throw result;
     return result;
   });
@@ -74,6 +74,11 @@ function fakeSdk(result: BetaMessage | Error = message()) {
 
 function params(config: ClientConfig = CONFIG_ON): Record<string, unknown> {
   return buildMessageParams(REQ, config) as Record<string, unknown>;
+}
+
+/** 중첩 객체에서 키 경로를 따라 값을 꺼낸다(any 없이 스키마를 읽기 위해) */
+function at(obj: unknown, ...keys: string[]): unknown {
+  return keys.reduce<unknown>((o, k) => (o as Record<string, unknown>)[k], obj);
 }
 
 function countOccurrences(haystack: string, needle: string): number {
@@ -283,28 +288,29 @@ describe("5.3 출력 스키마", () => {
   ];
 
   it("R-CL-20 최상위는 { issues: array }, additionalProperties: false", () => {
-    const s = OUTPUT_SCHEMA as Record<string, any>;
-    expect(s.type).toBe("object");
-    expect(s.additionalProperties).toBe(false);
-    expect(s.required).toEqual(["issues"]);
-    expect(s.properties.issues.type).toBe("array");
+    const s = OUTPUT_SCHEMA;
+    expect(at(s, "type")).toBe("object");
+    expect(at(s, "additionalProperties")).toBe(false);
+    expect(at(s, "required")).toEqual(["issues"]);
+    expect(at(s, "properties", "issues", "type")).toBe("array");
   });
 
   it("R-CL-20 항목은 7개 필드가 모두 required, additionalProperties: false", () => {
-    const itemSchema = (OUTPUT_SCHEMA as Record<string, any>).properties.issues.items;
-    expect(itemSchema.type).toBe("object");
-    expect(itemSchema.additionalProperties).toBe(false);
-    expect([...itemSchema.required].sort()).toEqual(FIELDS);
-    expect(Object.keys(itemSchema.properties).sort()).toEqual(FIELDS);
+    const itemSchema = at(OUTPUT_SCHEMA, "properties", "issues", "items");
+    expect(at(itemSchema, "type")).toBe("object");
+    expect(at(itemSchema, "additionalProperties")).toBe(false);
+    expect([...(at(itemSchema, "required") as string[])].sort()).toEqual(FIELDS);
+    expect(Object.keys(at(itemSchema, "properties") as object).sort()).toEqual(FIELDS);
   });
 
   it("R-CL-20 필드 타입: category enum 3개, sourcePage integer, suggestedText string|null", () => {
-    const props = (OUTPUT_SCHEMA as Record<string, any>).properties.issues.items.properties;
-    expect([...props.category.enum].sort()).toEqual(["essential", "optional", "supplement"]);
-    expect(allowedTypes(props.sourcePage)).toEqual(["integer"]);
-    expect(allowedTypes(props.suggestedText)).toEqual(["null", "string"]);
+    const props = at(OUTPUT_SCHEMA, "properties", "issues", "items", "properties");
+    const field = (name: string) => at(props, name) as Record<string, unknown>;
+    expect([...(at(props, "category", "enum") as string[])].sort()).toEqual(["essential", "optional", "supplement"]);
+    expect(allowedTypes(field("sourcePage"))).toEqual(["integer"]);
+    expect(allowedTypes(field("suggestedText"))).toEqual(["null", "string"]);
     for (const f of ["concept", "reason", "sourceQuote", "targetParagraphId"]) {
-      expect(allowedTypes(props[f]), f).toEqual(["string"]);
+      expect(allowedTypes(field(f)), f).toEqual(["string"]);
     }
   });
 

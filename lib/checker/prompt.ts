@@ -1,11 +1,11 @@
-// 프롬프트 문구와 조립. 명세: docs/specs/check-claude.md §5.2, §6
-// SYSTEM_PROMPT나 buildPrompt의 조립 형식을 바꾸면 PROMPT_VERSION도 바꾼다 (R-C1-17).
+// 프롬프트 문구, 출력 스키마, 조립. 명세: docs/specs/check-claude.md §5.2, §6, docs/specs/claude-client.md §5.3
+// SYSTEM_PROMPT, OUTPUT_SCHEMA, buildPrompt의 조립 형식 중 하나라도 바꾸면 PROMPT_VERSION도 바꾼다 (R-C1-17, R-CL-21).
 // 캐싱: system(①)과 cachedContext(②)는 같은 검사 안에서 글자 하나 다르지 않아야 한다 (R-C1-10~12).
 import type { ClaudeRequest } from "./claudeClient";
 import type { CheckSectionInput } from "./types";
 import { isBlank } from "./validate";
 
-export const PROMPT_VERSION = "check-claude/2026-12-10.2";
+export const PROMPT_VERSION = "check-claude/2026-12-10.3";
 
 export const SYSTEM_PROMPT = `당신은 의과대학 강의록과 학생이 만든 정리본을 대조하는 검토자입니다. 강의록 내용 가운데 정리본의 한 목차에서 빠졌거나 부족한 것을 찾아, 학생이 시험 전에 보충할 수 있게 알려 줍니다.
 
@@ -64,8 +64,42 @@ JSON 객체 하나만 출력합니다. 앞뒤에 설명이나 마크다운 코�
 
 빠진 것이 없으면 {"issues":[]}를 출력합니다.`;
 
-/** 구조화 출력 스키마 (claude-client.md R-CL-20). TODO(Red): 구현 전 스텁 */
-export const OUTPUT_SCHEMA: Record<string, unknown> = {};
+/**
+ * 구조화 출력 스키마 (R-CL-20). 모델 출력을 1차로 강제할 뿐이고, 최종 판단은 validate.ts가 한다 (R-CL-22).
+ * 지원되지 않는 제약(minLength, minimum 등)은 넣지 않는다.
+ */
+export const OUTPUT_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  properties: {
+    issues: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          concept: { type: "string" },
+          category: { type: "string", enum: ["essential", "supplement", "optional"] },
+          reason: { type: "string" },
+          sourcePage: { type: "integer" },
+          sourceQuote: { type: "string" },
+          suggestedText: { anyOf: [{ type: "string" }, { type: "null" }] },
+          targetParagraphId: { type: "string" },
+        },
+        required: [
+          "concept",
+          "category",
+          "reason",
+          "sourcePage",
+          "sourceQuote",
+          "suggestedText",
+          "targetParagraphId",
+        ],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["issues"],
+  additionalProperties: false,
+};
 
 /** R-C1-13, R-C1-14: 강의록(쪽 오름차순) + outline(있을 때만, 입력 순서) */
 function buildCachedContext(input: CheckSectionInput): string {
