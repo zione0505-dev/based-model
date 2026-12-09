@@ -9,7 +9,7 @@ export type CheckStatus = "done" | "failed";
 export type NoteFormat = "docx" | "pdf" | "txt";
 
 export interface NoteParagraph {
-  /** shared/ 공통 함수로 만든 ID. docx의 모든 <w:p>(빈 문단 포함) 순서로 p001부터 */
+  /** shared/ 공통 함수로 만든 ID, p001부터. docx는 모든 <w:p>(빈 문단 포함) 순서, PDF/TXT는 빈 줄 기준 문단 순서 */
   id: string;
   text: string;
 }
