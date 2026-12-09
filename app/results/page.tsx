@@ -3,10 +3,12 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
 import Link from "next/link";
 import IssueCard, { CATEGORY_LABEL } from "@/components/IssueCard";
+import { QuotaNotice, RemainingChecks, useCheckQuota } from "@/components/QuotaNotice";
 import {
   acceptedIssueIds,
   canExportWord,
   CheckError,
+  clearLecture,
   exportWord,
   loadCheckResult,
   loadDemoResult,
@@ -79,7 +81,7 @@ export default function ResultsPage() {
         {view.kind === "empty" && (
           <div className="flex flex-col gap-stack">
             <p className="break-keep text-body text-muted">검사 결과가 없어요.</p>
-            <Link href="/check" className="btn-primary">
+            <Link href="/check" className="btn-primary sm:self-start">
               파일 올리러 가기
             </Link>
           </div>
@@ -195,9 +197,21 @@ function ResultBody({ saved, demo }: { saved: SavedCheck; demo: boolean }) {
 
       <FeedbackSection checkId={demo ? null : checkId} />
 
-      <Link href="/check" className="btn-secondary">
+      <AgainSection />
+    </div>
+  );
+}
+
+/** 다시 검사하러 가기. 오늘 남은 검사 횟수와 제한 안내를 함께 보여 준다(지금은 mock에서만). */
+function AgainSection() {
+  const { quota, notice } = useCheckQuota();
+  return (
+    <div className="flex flex-col gap-item">
+      <QuotaNotice kind={notice} />
+      <Link href="/check" className="btn-secondary sm:self-start">
         파일 다시 고르기
       </Link>
+      <RemainingChecks quota={quota} />
     </div>
   );
 }
@@ -296,6 +310,7 @@ function WordSection({
         )}
         {state.kind === "done" && (
           <>
+            <p className="text-body font-semibold">다운로드 완료!</p>
             <p className="break-keep text-small text-muted">
               Word 파일을 받았어요. 정리본 문장은 그대로 두고 메모만 달았어요.
             </p>
@@ -310,6 +325,20 @@ function WordSection({
                 검사 기록은 저장하지 못했어요. Word 파일에는 영향이 없어요.
               </p>
             )}
+            {/* 자동으로 옮겨 가지 않는다. 사용자가 고른다. */}
+            <div className="flex flex-col gap-item pt-tight sm:flex-row">
+              <Link
+                href="/check"
+                // 업로드 칸이 빈 새 상태로 시작하도록, 이 탭에 남은 강의록 글자를 지운다.
+                onClick={() => clearLecture()}
+                className="btn-primary"
+              >
+                다른 정리본 검사하기
+              </Link>
+              <Link href="/" className="btn-secondary">
+                처음으로
+              </Link>
+            </div>
           </>
         )}
         {state.kind === "error" && (

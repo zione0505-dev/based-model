@@ -20,8 +20,10 @@ export default function Home() {
             <span className="text-body font-semibold text-subtle sm:text-lead">
               정리본 검사기
             </span>
+            {/* 줄은 "시험 전날," 뒤에서만 바꾼다. break-keep(word-break: keep-all)으로 단어 중간에서 끊기지 않게 한다. */}
             <span className="break-keep text-display font-bold tracking-tight sm:text-display-lg">
-              시험 전날, 내 정리본에 빠진 게 없을까?
+              <span className="block">시험 전날,</span>
+              <span className="block">내 정리본에 빠진 게 없을까?</span>
             </span>
           </h1>
           <div className="flex flex-col gap-tight">

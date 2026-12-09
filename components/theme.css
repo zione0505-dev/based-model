@@ -32,7 +32,7 @@
   /* ---- 글자 크기 (줄 간격 포함) ---------------------------------------- */
   --text-*: initial;
 
-  --text-display: 1.875rem; /* 랜딩 큰 제목 (휴대폰) */
+  --text-display: 1.625rem; /* 랜딩 큰 제목 (휴대폰, 640px 미만: 26px. 375px에서 "내 정리본에 빠진 게 없을까?"가 한 줄에 든다) */
   --text-display--line-height: 1.25;
   --text-display-lg: 3rem; /* 랜딩 큰 제목 (넓은 화면) */
   --text-display-lg--line-height: 1.2;

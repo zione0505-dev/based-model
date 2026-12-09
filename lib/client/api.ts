@@ -90,6 +90,48 @@ export function goToLogin(returnTo?: string): void {
 }
 
 // ---------------------------------------------------------------------------
+// 하루 검사 횟수 · 목차 수 제한 (화면 자리만. 실제 연결은 C 답을 받은 뒤 작업 6)
+// ---------------------------------------------------------------------------
+
+/** 하루 검사 횟수. C의 POST /api/check/start 기준 (팀 대화). 계약 문서 반영 전 */
+export const DAILY_CHECK_LIMIT = 5;
+/** 한 번에 검사할 수 있는 목차 수 */
+export const MAX_SECTIONS = 30;
+
+export interface CheckQuota {
+  remaining: number;
+  limit: number;
+}
+
+/** 검사 시작 전에 띄우는 제한 안내 */
+export type QuotaNoticeKind = "dailyLimit" | "tooManySections";
+
+/**
+ * 오늘 남은 검사 횟수.
+ * 서버가 알려 주는 방법이 정해지기 전이라 실제 모드는 null(자리를 숨긴다).
+ * mock은 주소의 ?quota=n (0~limit, 기본 3)을 쓴다.
+ */
+export async function getCheckQuota(): Promise<CheckQuota | null> {
+  if (!USE_MOCK) return null;
+  const raw = new URLSearchParams(window.location.search).get("quota");
+  const n = raw === null ? 3 : Number(raw);
+  const remaining = Number.isInteger(n) ? Math.min(Math.max(n, 0), DAILY_CHECK_LIMIT) : 3;
+  return { remaining, limit: DAILY_CHECK_LIMIT };
+}
+
+/**
+ * mock에서 안내 문구 자리를 미리 보기 위한 값: ?quotaNotice=daily|sections.
+ * 실제 모드는 늘 null. (작업 6에서 검사 시작 오류로 바꾼다)
+ */
+export function previewQuotaNotice(): QuotaNoticeKind | null {
+  if (!USE_MOCK) return null;
+  const raw = new URLSearchParams(window.location.search).get("quotaNotice");
+  if (raw === "daily") return "dailyLimit";
+  if (raw === "sections") return "tooManySections";
+  return null;
+}
+
+// ---------------------------------------------------------------------------
 // 타입
 // ---------------------------------------------------------------------------
 

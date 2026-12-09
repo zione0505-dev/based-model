@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import FileDropZone from "@/components/FileDropZone";
+import { QuotaNotice, RemainingChecks, useCheckQuota } from "@/components/QuotaNotice";
 import CheckProgress, {
   AUTH_EXPIRED_MSG,
   type SectionState,
@@ -111,6 +112,8 @@ export default function CheckPage() {
   // 로그인이 끝나(401) 검사를 멈췄는지
   const [authExpired, setAuthExpired] = useState(false);
   const loginTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 오늘 남은 검사 횟수 · 제한 안내 (지금은 mock에서만 보인다)
+  const { quota, notice: quotaNotice } = useCheckQuota();
 
   useEffect(() => {
     return () => {
@@ -362,8 +365,9 @@ export default function CheckPage() {
   }
 
   const starting = start.kind === "starting";
+  const quotaUsedUp = quotaNotice === "dailyLimit";
   const canStart =
-    summaryFile !== null && lecture.kind === "ready" && !starting;
+    summaryFile !== null && lecture.kind === "ready" && !starting && !quotaUsedUp;
 
   return (
     <main className="flex flex-1 flex-col bg-surface text-ink">
@@ -411,6 +415,7 @@ export default function CheckPage() {
         </div>
 
         <div className="flex flex-col gap-item">
+          <QuotaNotice kind={quotaNotice} />
           <button
             type="button"
             onClick={handleStart}
@@ -419,11 +424,12 @@ export default function CheckPage() {
           >
             {starting ? "시작하는 중…" : "검사 시작"}
           </button>
-          {!canStart && !starting && (
+          {!canStart && !starting && !quotaUsedUp && (
             <p className="break-keep text-small text-subtle">
               두 파일이 모두 준비되면 누를 수 있어요.
             </p>
           )}
+          <RemainingChecks quota={quota} />
           <div aria-live="polite">
             {start.kind === "error" && (
               <p role="alert" className="break-keep text-small text-danger">
