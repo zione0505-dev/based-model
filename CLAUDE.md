@@ -20,6 +20,7 @@
 3. API 키, `.env*`, 실제 강의록·정리본 파일을 커밋하거나 업로드하지 않는다. 테스트에는 `shared/mock-result.json`을 쓴다.
 4. 근거를 지어내지 않는다. `sourceQuote`와 `sourcePage`는 강의록 원문에 있는 내용만 쓴다.
 5. 기존 정리본 문장은 수정하지 않는다. 메모(comment)만 추가한다.
+6. (MVP) 텍스트 추출과 Word 메모 출력은 브라우저에서 한다. `/api/check`에는 목차 단위 텍스트만 보내고, 원본 파일은 서버·DB에 저장하지 않는다. 문단 ID는 `shared/` 공통 함수로만 만든다.
 
 ## 상세 문서
 - API 요청·응답: [docs/api-contract.md](docs/api-contract.md)
