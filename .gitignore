@@ -221,3 +221,29 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ===== based-model (Next.js) 추가 =====
+# 위 Python 템플릿의 lib/ 규칙이 Next.js의 lib 폴더를 무시하지 않도록 다시 포함한다
+!lib/
+!/lib/**
+
+# env (예시 파일만 커밋)
+.env
+.env.*
+!.env.example
+
+# Node / Next.js
+node_modules/
+.next/
+*.tsbuildinfo
+next-env.d.ts
+
+# Claude 개인 설정
+.claude/settings.local.json
+CLAUDE.local.md
+
+# 실제 학습자료와 산출물
+uploads/
+outputs/
+temp/
+*.log
