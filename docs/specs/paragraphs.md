@@ -1,7 +1,7 @@
 # 명세: 정리본 문단 분할 (`shared/paragraphs.ts`)
 
-- 상태: 승인됨 (2026-12-10)
-- 관련: 검사 엔진(A)의 `Issue.targetParagraphId`, Word 메모 출력(C)의 메모 위치
+- 상태: 승인됨 (2026-12-10). 4.5절(제목 수준) 추가 승인 (2026-12-10)
+- 관련: 검사 엔진(A)의 `Issue.targetParagraphId`, Word 메모 출력(C)의 메모 위치, 목차 나누기(`docs/specs/sections.md`)
 - 형식: EARS (Ubiquitous / When / While / If-Then / Where)
 
 ## 1. 목적
@@ -14,6 +14,11 @@ A와 C가 같은 정리본 파일에서 **항상 같은 문단 ID**를 얻도록
 export type Paragraph = { id: string; text: string; isEmpty: boolean };
 export function splitDocxParagraphs(buf: ArrayBuffer): Promise<Paragraph[]>;
 export function splitTextParagraphs(text: string): Paragraph[]; // txt 내용 또는 PDF에서 뽑은 텍스트
+
+// 4.5절 추가분 (목차 나누기용). 위 세 export는 바뀌지 않는다.
+export type OutlinedParagraph = Paragraph & { outlineLevel: number | null };
+export function splitDocxOutline(buf: ArrayBuffer): Promise<OutlinedParagraph[]>;
+export function splitTextOutline(text: string): OutlinedParagraph[];
 ```
 
 ## 3. 용어
@@ -21,6 +26,9 @@ export function splitTextParagraphs(text: string): Paragraph[]; // txt 내용 �
 - **문서 순서**: XML 트리를 깊이 우선 전위 순회(pre-order)한 순서. 바깥 문단이 그 안에 중첩된 문단(글상자 등)보다 먼저 온다.
 - **공백**: JavaScript 정규식 `\s`에 해당하는 문자. 스페이스, 탭, 줄바꿈, NBSP(U+00A0), 전각 공백(U+3000), BOM(U+FEFF) 등이 포함된다.
 - **런 직속 요소**: 부모가 `w:r`인 요소.
+- **제목 수준(outline level)**: Word의 개요 수준. `w:outlineLvl/@w:val`의 0~8이 제목 1~9에 해당하고, 9는 본문 수준이다.
+- **문단 스타일**: `word/styles.xml`의 `w:style` 중 `w:type="paragraph"`인 것. `w:styleId`로 찾는다.
+- **기본 문단 스타일**: 문단 스타일 중 `w:default`가 `1`·`true`·`on`인 것. 여러 개면 문서 순서상 첫 번째.
 
 ## 4. 요구사항
 
@@ -58,6 +66,8 @@ export function splitTextParagraphs(text: string): Paragraph[]; // txt 내용 �
 | R-P-21 | If-Then | zip 안에 `word/document.xml`이 없으면 시스템은 메시지에 `word/document.xml`이 들어간 `Error`를 throw해야 한다. |
 | R-P-22 | If-Then | document.xml을 XML로 파싱할 수 없거나 `w:body`가 없으면 시스템은 메시지에 `document.xml`이 들어간 `Error`를 throw해야 한다. |
 
+> R-P-10은 `splitDocxParagraphs`에 적용된다. `splitDocxOutline`은 R-P-42에 따라 `word/styles.xml`도 읽는다. (2026-12-10 추가 설명, 요구사항 문장은 그대로)
+
 ### 4.4 txt / PDF 텍스트
 
 | ID | 유형 | 요구사항 |
@@ -68,6 +78,40 @@ export function splitTextParagraphs(text: string): Paragraph[]; // txt 내용 �
 | R-P-33 | Ubiquitous | 시스템은 빈 문단을 만들지 않아야 한다. 앞뒤 빈 줄은 문단이 되지 않고, 모든 결과의 `isEmpty`는 `false`이다. 입력이 비었거나 공백뿐이면 빈 배열을 반환한다. |
 | R-P-34 | Ubiquitous | 시스템은 txt 문단에도 R-P-02 형식의 ID를 1번부터 부여해야 한다. |
 
+### 4.5 제목 수준 (`splitDocxOutline`, `splitTextOutline`)
+
+| ID | 유형 | 요구사항 |
+|---|---|---|
+| R-P-40 | Ubiquitous | 모듈은 `OutlinedParagraph` 타입과 `splitDocxOutline`, `splitTextOutline` 함수를 `shared/paragraphs.ts`에서 추가로 export해야 한다. 기존 `Paragraph` 타입과 `splitDocxParagraphs`, `splitTextParagraphs`의 시그니처와 결과는 바꾸지 않는다. |
+| R-P-41 | Ubiquitous | 같은 입력에 대해 `splitDocxOutline`의 결과는 `splitDocxParagraphs`의 결과와 배열 길이·순서가 같고, 각 원소의 `id`·`text`·`isEmpty`가 완전히 같아야 한다. 표, 중첩 표, 콘텐츠 컨트롤, 글상자, `mc:AlternateContent`, 변경 추적(`w:ins`·`w:del`·`w:moveFrom`·`w:moveTo`)이 섞인 문서에서도 같다. R-P-02~R-P-23(오류 요구사항 R-P-20~22 포함)이 그대로 적용된다. |
+| R-P-42 | When | `splitDocxOutline`은 `word/document.xml`과 `word/styles.xml`만 읽어야 한다. 그 밖의 파트(`stylesWithEffects.xml`, 머리글 등)는 읽지 않는다. |
+| R-P-43 | Ubiquitous | 시스템은 각 문단의 제목 수준 값을 다음 순서로 찾아, **처음 찾은 유효한 값**으로 정해야 한다. ① 문단의 `w:pPr` 직속 `w:outlineLvl` ② `w:pPr` 직속 `w:pStyle/@w:val`이 가리키는 문단 스타일의 `w:pPr` 직속 `w:outlineLvl` ③ 그 스타일의 `w:basedOn/@w:val`을 따라 부모 문단 스타일로 올라가며 같은 방식으로 찾음 ④ `w:pStyle`이 없거나 가리키는 스타일이 없으면 기본 문단 스타일에서 ②·③과 같은 방식으로 찾음. `w:pPrChange` 안의 `w:pPr`(변경 전 서식)은 보지 않는다. |
+| R-P-44 | Ubiquitous | 시스템은 찾은 값이 0~8 정수이면 `outlineLevel`을 그 값으로, 9이면 `null`로 정해야 한다. 9는 유효한 값이므로 9를 찾으면 더 올라가지 않는다(예: 제목 스타일 문단에 직접 `outlineLvl=9`를 주면 본문). 끝까지 찾지 못하면 `null`이다. |
+| R-P-45 | If-Then | `w:outlineLvl`에 `w:val`이 없거나, 값이 0~9 정수가 아니면 시스템은 그 요소를 없는 것으로 보고 다음 단계로 넘어가야 한다. |
+| R-P-46 | If-Then | `basedOn`을 따라가다 이미 거친 스타일을 다시 만나거나(순환) 가리키는 스타일이 없으면, 시스템은 그 단계에서 찾기를 멈춰야 한다. 순환은 오류가 아니다. |
+| R-P-47 | Ubiquitous | 시스템은 스타일 **이름**(`w:name`, 예: "Heading 1", "제목 1")이나 styleId 문자열로 제목 여부를 판단하지 않아야 한다. `outlineLvl` 값만 쓴다. |
+| R-P-48 | If-Then | `word/styles.xml`이 없거나, XML로 파싱할 수 없거나, 루트가 `w:styles`가 아니면 시스템은 오류를 내지 않고 R-P-43의 ①만 적용해야 한다. |
+| R-P-49 | Ubiquitous | 시스템은 표·글상자 안 문단에도 같은 방식으로 `outlineLevel`을 정해야 한다. 번호 매기기(`w:numPr`)는 제목 수준에 영향을 주지 않는다. |
+| R-P-50 | Ubiquitous | `splitTextOutline(text)`는 `splitTextParagraphs(text)`의 각 원소에 `outlineLevel: null`을 더한 결과를 반환해야 한다. |
+| R-P-51 | Ubiquitous | `splitDocxOutline`·`splitTextOutline`도 R-P-03(같은 입력 → 같은 결과)과 R-P-05(브라우저·Node 공용)를 따른다. |
+
+#### 4.5 테스트 항목
+
+| 요구사항 | 테스트 |
+|---|---|
+| R-P-40 | 새 export 존재, `OutlinedParagraph` 키가 `id`·`isEmpty`·`outlineLevel`·`text`. 기존 R-P-01 테스트(키 3개)는 그대로 통과 |
+| R-P-41 | 표+중첩 표+`w:sdt`+글상자(Choice/Fallback)+`w:ins`/`w:del`/`w:moveFrom`/`w:moveTo`+`w:tab`/`w:br`+빈 문단+제목 스타일이 섞인 문서 1개, 기존 테스트의 docx 입력 전부에 대해 두 함수의 `{id,text,isEmpty}`가 같음. 오류 입력(R-P-20~22)에서 같은 메시지 조건으로 throw |
+| R-P-42 | `styles.xml`과 `stylesWithEffects.xml`이 서로 다른 값을 가지면 `styles.xml` 값을 씀 |
+| R-P-43 | ① 직접 값 ② 스타일 값 ③ 2단계 basedOn 상속 ④ 기본 문단 스타일 값 / 직접 값이 스타일 값보다 우선 / `pPrChange` 안 값 무시 / 없는 styleId → 기본 스타일 |
+| R-P-44 | 0, 8 → 그대로, 9 → null, 직접 9 + 스타일 0 → null |
+| R-P-45 | `val` 없음, `"10"`, `"-1"`, `"1.5"`, `"a"` → 다음 단계로 |
+| R-P-46 | 값 없는 A→B→A 순환 → 오류 없이 null / B에 값 1이 있는 A→B→A 순환 → 1 / 없는 basedOn → null |
+| R-P-47 | 이름 "heading 1"·styleId "Heading1"인데 outlineLvl 없음 → null / 이름 "본문"·styleId "1"인데 outlineLvl 0 → 0 |
+| R-P-48 | styles.xml 없음 / 깨진 XML / 루트가 다름 → 오류 없이 직접 값만 |
+| R-P-49 | 표 셀·글상자 안 제목 스타일 문단 → 값 있음 / `numPr`만 있는 문단 → null |
+| R-P-50 | txt 결과 = `splitTextParagraphs` + null |
+| R-P-51 | 두 번 호출 결과 같음 |
+
 ## 5. 범위 밖 / 미결 항목
 
 - **글상자 문단(R-P-19) (확정, 2026-12-10)**: C와 합의해 "번호를 매긴다"로 정했다. 이 정책이 바뀌면 그 뒤에 오는 문단의 ID가 모두 바뀌므로, 바꾸려면 다시 합의해야 한다.
@@ -75,6 +119,8 @@ export function splitTextParagraphs(text: string): Paragraph[]; // txt 내용 �
 - `.doc`(구 바이너리 형식)는 지원하지 않는다. zip이 아니므로 R-P-20 오류가 난다.
 - `ArrayBuffer`만 받는다. Node에서 `Buffer`를 넘길 때는 호출하는 쪽에서 `ArrayBuffer`로 바꿔야 한다.
 - PDF에서 텍스트를 뽑는 일은 이 모듈의 범위가 아니다. 뽑은 텍스트를 `splitTextParagraphs`에 넘긴다.
+- 제목 수준(4.5절): `w:docDefaults/w:pPrDefault`의 `outlineLvl`, `stylesWithEffects.xml`, 번호 매기기 수준, 글꼴 크기·굵기로 제목을 추정하는 일은 하지 않는다. 스타일 파트가 `word/styles.xml`이 아닌 경로에 있는 docx는 R-P-48처럼 ①만 적용된다.
+- `Paragraph` 타입에 `outlineLevel`을 직접 추가하지 않은 이유: 기존 R-P-01 테스트가 키 3개를 고정하고 있고, `Paragraph`를 쓰는 다른 코드에 영향을 주지 않기 위해서다(A안, 2026-12-10 승인).
 
 ## 6. ID 형식과 계약 문서
 
@@ -85,3 +131,4 @@ export function splitTextParagraphs(text: string): Paragraph[]; // txt 내용 �
 | 날짜 | 변경 | 승인 |
 |---|---|---|
 | 2026-12-10 | R-P-19(글상자 문단)를 [미정]에서 확정으로 바꿈. C와 합의해 글상자 안 문단도 R-P-11에 따라 번호를 매긴다. 요구사항 문장 자체는 그대로이고 [미정] 표시만 없앰. | A 강지원 |
+| 2026-12-10 | 4.5절(제목 수준, R-P-40~51) 추가. `OutlinedParagraph`·`splitDocxOutline`·`splitTextOutline`을 새로 export한다. 기존 요구사항 ID·문장, `Paragraph` 타입, 기존 함수 결과는 바꾸지 않음. R-P-10 아래에 적용 범위 설명만 덧붙임. 목차 나누기(`docs/specs/sections.md`)에서 쓴다. | A 강지원 |
