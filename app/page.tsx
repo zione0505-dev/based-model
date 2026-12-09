@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { getStartHref } from "@/lib/client/api";
+import StartLink from "@/components/StartLink";
 
 const STEPS = [
   { title: "올리기", description: "정리본과 강의록 PDF를 올려요." },
@@ -53,12 +53,7 @@ export default function Home() {
         </section>
 
         <div className="flex flex-col gap-item sm:flex-row">
-          <Link
-            href={getStartHref()}
-            className="btn-primary"
-          >
-            검사 시작
-          </Link>
+          <StartLink className="btn-primary">검사 시작</StartLink>
           <Link
             href="/results?demo=1"
             className="btn-secondary"

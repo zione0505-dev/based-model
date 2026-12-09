@@ -1,79 +1,70 @@
-// 화면(B)에서 쓰는 클라이언트 쪽 함수 모음.
+// 화면(B)에서 쓰는 클라이언트 쪽 함수 모음. 화면은 API를 직접 부르지 않고 이 파일의 함수만 쓴다.
 // NEXT_PUBLIC_USE_MOCK=1이면 shared/mock-result.json으로 가짜 동작한다.
 
-import type { CheckResult, Issue } from "@/shared/types";
+import type {
+  CheckRequest,
+  CheckResult,
+  Issue,
+  LecturePage,
+  NoteFormat,
+  NoteParagraph,
+  SaveRequest,
+} from "@/shared/types";
+import { splitDocxParagraphs, splitTextParagraphs } from "@/shared/paragraphs";
+import { hasSupabaseEnv, loginRedirectPath, safeNextPath } from "@/lib/auth";
+import { createSupabaseBrowserClient } from "@/lib/auth/client";
 import mockResult from "@/shared/mock-result.json";
 import demoResult from "./demoResult.json";
+// A의 extractPages(lib/client/extractPages.ts)가 나오면 이 한 줄만 바꾼다. 화면은 아래 re-export를 쓴다.
+import { extractPages } from "./extractPages.mock";
+
+export { extractPages };
+export type { ExtractPagesResult } from "./extractPages.mock";
 
 const USE_MOCK = process.env.NEXT_PUBLIC_USE_MOCK === "1";
 
 // ---------------------------------------------------------------------------
-// 로그인
+// 로그인 (C의 lib/auth를 쓴다)
 // ---------------------------------------------------------------------------
 
 /**
- * 로그인 여부.
- * 로그인 코드(C 담당, Supabase 이메일 OTP)가 아직 없어서 지금은 항상 true를 돌려준다.
- * 로그인 코드가 들어오면 그쪽 함수를 불러다 쓰도록 이 함수만 바꾼다.
+ * 로그인 여부. 화면은 로그인 여부를 이 함수로만 확인한다.
+ * mock이면 로그인된 것으로 본다. Supabase 설정 값이 없으면 로그인할 수 없으므로 false.
+ * (화면 이동용 확인이다. 실제로 막는 일은 proxy.ts와 API의 401이 한다.)
  */
-export function isLoggedIn(): boolean {
-  return true;
+export async function isLoggedIn(): Promise<boolean> {
+  if (USE_MOCK) return true;
+  if (!hasSupabaseEnv()) return false;
+  try {
+    const { data } = await createSupabaseBrowserClient().auth.getSession();
+    return data.session !== null;
+  } catch {
+    return false;
+  }
 }
 
-/** 로그인 화면 경로. C가 로그인 화면을 만들면 그 경로로 바꾼다. */
-const LOGIN_BASE = "/login";
-/** 로그인 뒤 돌아갈 주소를 기억해 두는 sessionStorage 키 */
-const RETURN_KEY = "based-model:return-to";
-
-/** "검사 시작" 버튼이 보낼 주소. 로그인했으면 /check, 아니면 로그인 화면. */
-export function getStartHref(): string {
-  return isLoggedIn() ? "/check" : loginHref("/check");
+/** "검사 시작"이 보낼 주소. 로그인했으면 /check, 아니면 로그인 화면(돌아올 곳 /check). */
+export async function getStartHref(): Promise<string> {
+  return (await isLoggedIn()) ? "/check" : loginHref("/check");
 }
 
 /** 로그인 화면 주소. 로그인 뒤 돌아갈 곳을 ?next=로 붙인다. */
 export function loginHref(returnTo: string): string {
-  return `${LOGIN_BASE}?next=${encodeURIComponent(safeReturnPath(returnTo))}`;
-}
-
-/** 같은 사이트 안 경로만 허용한다. 다른 사이트(//…)나 로그인 화면 자체는 첫 화면으로 바꾼다. */
-function safeReturnPath(path: string | null | undefined): string {
-  if (!path || !path.startsWith("/") || path.startsWith("//") || path.startsWith("/\\")) {
-    return "/";
-  }
-  if (path === LOGIN_BASE || path.startsWith(`${LOGIN_BASE}?`) || path.startsWith(`${LOGIN_BASE}/`)) {
-    return "/";
-  }
-  return path;
+  return loginRedirectPath(safeNextPath(returnTo, "/"));
 }
 
 let redirectingToLogin = false;
 
 /**
- * 현재 주소(또는 returnTo)를 기억해 두고 로그인 화면으로 보낸다.
+ * 현재 주소(또는 returnTo)로 돌아오도록 로그인 화면으로 보낸다.
  * 여러 요청이 한꺼번에 401을 받아도 한 번만 옮겨 간다.
  */
 export function goToLogin(returnTo?: string): void {
   if (redirectingToLogin) return;
   redirectingToLogin = true;
-  const path = safeReturnPath(
-    returnTo ?? window.location.pathname + window.location.search,
+  window.location.assign(
+    loginHref(returnTo ?? window.location.pathname + window.location.search),
   );
-  writeStorage(RETURN_KEY, path);
-  window.location.assign(loginHref(path));
-}
-
-/**
- * 로그인을 마친 뒤 돌아갈 주소. 로그인 화면(C 담당)에서 쓰도록 둔다.
- * ?next= 값을 먼저 쓰고, 없으면 기억해 둔 주소, 둘 다 없으면 "/". 한 번 읽으면 지운다.
- */
-export function takeReturnPath(next?: string | null): string {
-  const saved = readStorage<string>(RETURN_KEY);
-  try {
-    sessionStorage.removeItem(RETURN_KEY);
-  } catch {
-    // 저장소를 못 쓰는 환경이면 지울 것도 없다.
-  }
-  return safeReturnPath(next ?? saved);
 }
 
 // ---------------------------------------------------------------------------
@@ -121,52 +112,9 @@ export function errorKindOf(error: unknown): CheckErrorKind {
   return error instanceof CheckError ? error.kind : "other";
 }
 
-// ---------------------------------------------------------------------------
-// 공개 함수
-// ---------------------------------------------------------------------------
-
-/** 검사를 시작하고 단원 목록을 받는다. 단원 목록은 checkSection에 붙이려고 기억해 둔다. */
-export async function startCheck(
-  summaryFile: File,
-  pages: ExtractedPage[],
-  lectureName: string,
-): Promise<StartCheckResult> {
-  const result = USE_MOCK
-    ? await mockStartCheck()
-    : await realStartCheck(summaryFile, pages, lectureName);
-  outlines.set(
-    result.checkId,
-    result.sections.map((s) => ({ id: s.sectionId, title: s.title })),
-  );
-  return result;
-}
-
-async function realStartCheck(
-  summaryFile: File,
-  pages: ExtractedPage[],
-  lectureName: string,
-): Promise<StartCheckResult> {
-  // 정리본을 단원·문단으로 나누는 공통 함수(A 담당, shared/)가 나오면 연결한다.
-  // 서버를 부르게 되면 postJson(…, { on401: "throw" })로 불러 업로드 화면이 안내를 먼저 보여 주게 한다.
-  // 단원 id는 그 결과 순서대로 sectionIdAt(0), sectionIdAt(1) … 로 붙인다.
-  void summaryFile;
-  void pages;
-  void lectureName;
-  throw notReady("검사 시작");
-}
-
-/** 단원 하나를 검사해 이슈 목록을 받는다. 전체 단원 목록(outline)은 여기서 붙인다. */
-export async function checkSection(
-  checkId: string,
-  sectionId: string,
-): Promise<Issue[]> {
-  const payload = buildSectionPayload(checkId, sectionId);
-  if (USE_MOCK) return mockCheckSection(payload);
-  // POST /api/check는 단원 문단·강의록 텍스트도 필요하다. startCheck 연결 때 함께 보낸다.
-  // 보낼 때는 payload(checkId, sectionId, outline)를 그대로 본문에 넣고,
-  // 진행 화면이 안내를 먼저 보여 주도록 postJson(…, { on401: "throw" })로 부른다.
-  void payload;
-  throw notReady("단원 검사");
+/** 잠깐 뒤 다시 하면 될 수도 있는 오류인지 (자동 재시도 대상) */
+export function isRetryable(kind: CheckErrorKind): boolean {
+  return kind === "timeout" || kind === "network" || kind === "server";
 }
 
 // ---------------------------------------------------------------------------
@@ -179,39 +127,245 @@ export interface OutlineItem {
   title: string;
 }
 
-/** checkSection 한 번에 보내는 값 */
-export interface SectionPayload {
-  checkId: string;
-  sectionId: string;
-  outline: OutlineItem[];
-}
-
 /** 0부터 센 순서를 단원 id로: 0 → "s01", 9 → "s10" */
 export function sectionIdAt(index: number): string {
   return `s${String(index + 1).padStart(2, "0")}`;
 }
 
-/** startCheck에서 받은 단원 목록. checkId별로 이 탭에서만 기억한다. */
-const outlines = new Map<string, OutlineItem[]>();
-
-function buildSectionPayload(checkId: string, sectionId: string): SectionPayload {
-  const outline = outlines.get(checkId);
-  if (!outline) {
-    throw new CheckError("other", "검사 정보를 찾지 못했어요. 검사를 처음부터 다시 시작해 주세요.");
-  }
-  if (!outline.some((item) => item.id === sectionId)) {
-    throw new CheckError("other", "목록에 없는 단원이에요.");
-  }
-  // 호출하는 쪽이 바꿔도 기억해 둔 목록이 흔들리지 않게 복사해서 보낸다.
-  return { checkId, sectionId, outline: outline.map((item) => ({ ...item })) };
+/**
+ * 밖(서버 또는 A의 목차 나누기)에서 나눠 준 단원.
+ * 단원에 속한 문단 ID 목록이 있어야 note.paragraphs를 고를 수 있다. 모양은 A와 합의해 맞춘다.
+ */
+export interface ProvidedSection {
+  id: string;
+  title: string;
+  paragraphIds: string[];
 }
 
+const SECTION_ID = /^s\d{2,}$/;
+
+/**
+ * 나눠 준 단원(provided)이 쓸 만하면 그대로, 아니면 정리본 전체를 단원 하나(s01, 제목은 파일 이름)로 둔다.
+ * 화면은 startCheck가 돌려준 sections만 보므로, 단원을 나누는 곳이 생겨도 화면은 고치지 않는다.
+ */
+function resolveSections(
+  provided: ProvidedSection[] | null | undefined,
+  paragraphs: NoteParagraph[],
+  fileName: string,
+): { outline: OutlineItem[]; members: Map<string, NoteParagraph[]> } {
+  const byId = new Map(paragraphs.map((p) => [p.id, p]));
+  if (provided && provided.length > 0) {
+    const ids = new Set<string>();
+    const valid = provided.every((s) => {
+      if (!SECTION_ID.test(s.id) || ids.has(s.id) || !s.title?.trim()) return false;
+      ids.add(s.id);
+      return Array.isArray(s.paragraphIds) && s.paragraphIds.every((id) => byId.has(id));
+    });
+    if (valid) {
+      return {
+        outline: provided.map((s) => ({ id: s.id, title: s.title.trim() })),
+        members: new Map(
+          provided.map((s) => [s.id, s.paragraphIds.map((id) => byId.get(id)!)]),
+        ),
+      };
+    }
+  }
+  const id = sectionIdAt(0);
+  return {
+    outline: [{ id, title: baseName(fileName) }],
+    members: new Map([[id, paragraphs]]),
+  };
+}
+
+/**
+ * 목차 나누기는 아직 합의 전이라(docs/plans/sections.md) 나눠 주는 곳이 없다.
+ * A가 넣으면 여기서 받아 온다. null이면 정리본 전체를 단원 하나로 검사한다.
+ */
+async function fetchProvidedSections(): Promise<ProvidedSection[] | null> {
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// 검사 한 번의 정보 (이 탭의 메모리에만 둔다. 원본 파일은 서버·저장소에 보내지 않는다)
+// ---------------------------------------------------------------------------
+
+interface CheckSession {
+  checkId: string;
+  outline: OutlineItem[];
+  /** 단원 id → 그 단원의 문단 (빈 문단 포함, 보낼 때 뺀다) */
+  members: Map<string, NoteParagraph[]>;
+  note: { fileName: string; format: NoteFormat; paragraphs: NoteParagraph[] };
+  lecture: { fileName: string; pages: LecturePage[] };
+  /** docx 정리본 원본. Word 메모를 여기에 단다. PDF/TXT는 null (문단으로 새 docx를 만든다) */
+  docx: ArrayBuffer | null;
+}
+
+/** 마지막 검사 하나만 기억한다. 새 검사를 시작하면 앞 것은 버린다. */
+let current: CheckSession | null = null;
+
+function sessionFor(checkId: string): CheckSession {
+  if (!current || current.checkId !== checkId) {
+    throw new CheckError("other", "검사 정보를 찾지 못했어요. 검사를 처음부터 다시 시작해 주세요.");
+  }
+  return current;
+}
+
+// ---------------------------------------------------------------------------
+// 검사
+// ---------------------------------------------------------------------------
+
+/** 정리본을 문단으로 나누고 검사를 시작한다. 단원 목록을 돌려준다. */
+export async function startCheck(
+  summaryFile: File,
+  pages: ExtractedPage[],
+  lectureName: string,
+): Promise<StartCheckResult> {
+  current = null;
+  const session = USE_MOCK
+    ? await mockStartSession(summaryFile, pages, lectureName)
+    : await realStartSession(summaryFile, pages, lectureName);
+  current = session;
+  return {
+    checkId: session.checkId,
+    sections: session.outline.map((s) => ({ sectionId: s.id, title: s.title })),
+  };
+}
+
+async function realStartSession(
+  file: File,
+  pages: ExtractedPage[],
+  lectureName: string,
+): Promise<CheckSession> {
+  const format = noteFormatOf(file.name);
+  const { paragraphs, docx } = await readNote(file, format);
+  if (!paragraphs.some((p) => p.text.trim() !== "")) {
+    throw new CheckError(
+      "other",
+      "정리본에서 글자를 찾지 못했어요. 글자가 들어 있는 파일로 올려 주시겠어요?",
+    );
+  }
+  const { outline, members } = resolveSections(
+    await fetchProvidedSections(),
+    paragraphs,
+    file.name,
+  );
+  return {
+    checkId: newCheckId(),
+    outline,
+    members,
+    note: { fileName: file.name, format, paragraphs },
+    lecture: { fileName: lectureName, pages: toLecturePages(pages) },
+    docx,
+  };
+}
+
+/** 정리본 → 문단 (shared/ 공통 함수). docx는 원본 바이트도 돌려준다. */
+async function readNote(
+  file: File,
+  format: NoteFormat,
+): Promise<{ paragraphs: NoteParagraph[]; docx: ArrayBuffer | null }> {
+  try {
+    if (format === "docx") {
+      const buf = await file.arrayBuffer();
+      const paragraphs = await splitDocxParagraphs(buf);
+      return { paragraphs: paragraphs.map(({ id, text }) => ({ id, text })), docx: buf };
+    }
+    let text: string;
+    if (format === "txt") {
+      text = await file.text();
+    } else {
+      const result = await extractPages(file);
+      if (result.isScanned) {
+        throw new CheckError(
+          "other",
+          "이 정리본 PDF에서는 글자를 찾지 못했어요. 글자를 선택할 수 있는 PDF나 Word로 올려 주시겠어요?",
+        );
+      }
+      // 쪽 경계는 빈 줄로 이어 문단 경계로 본다.
+      text = result.pages.map((p) => p.text).join("\n\n");
+    }
+    return {
+      paragraphs: splitTextParagraphs(text).map(({ id, text }) => ({ id, text })),
+      docx: null,
+    };
+  } catch (error) {
+    if (error instanceof CheckError) throw error;
+    throw new CheckError(
+      "other",
+      "정리본을 읽어 오지 못했어요. 다른 파일로 한 번 더 올려 주시겠어요?",
+    );
+  }
+}
+
+function noteFormatOf(fileName: string): NoteFormat {
+  const name = fileName.toLowerCase();
+  if (name.endsWith(".docx")) return "docx";
+  if (name.endsWith(".pdf")) return "pdf";
+  return "txt";
+}
+
+function toLecturePages(pages: ExtractedPage[]): LecturePage[] {
+  return pages.map((p) => ({ page: p.n, text: p.text }));
+}
+
+function baseName(fileName: string): string {
+  const dot = fileName.lastIndexOf(".");
+  const name = dot > 0 ? fileName.slice(0, dot) : fileName;
+  return name.trim() || "정리본";
+}
+
+/** c-20261210-3f9a1c2b */
+function newCheckId(): string {
+  const d = new Date();
+  const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
+  const bytes = crypto.getRandomValues(new Uint8Array(4));
+  const rand = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `c-${ymd}-${rand}`;
+}
+
+/** 단원 하나를 검사해 이슈 목록을 받는다. 전체 단원 목록(outline)은 여기서 붙인다. */
+export async function checkSection(checkId: string, sectionId: string): Promise<Issue[]> {
+  const session = sessionFor(checkId);
+  const section = session.outline.find((s) => s.id === sectionId);
+  if (!section) throw new CheckError("other", "목록에 없는 단원이에요.");
+
+  if (USE_MOCK) return mockCheckSection(session, sectionId);
+
+  const body: CheckRequest = {
+    checkId,
+    section: { ...section },
+    // 호출마다 같은 내용이어야 한다(프롬프트 캐싱). 복사해서 보낸다.
+    outline: session.outline.map((s) => ({ ...s })),
+    note: {
+      fileName: session.note.fileName,
+      format: session.note.format,
+      paragraphs: (session.members.get(sectionId) ?? []).filter((p) => p.text.trim() !== ""),
+    },
+    lecture: session.lecture,
+  };
+  // 진행 화면이 안내를 먼저 보여 주도록 401에서 바로 옮겨 가지 않는다.
+  const data = await postJson("/api/check", body, {
+    on401: "throw",
+    timeoutMs: CHECK_TIMEOUT_MS,
+  });
+  if (
+    !data ||
+    typeof data !== "object" ||
+    !Array.isArray((data as { issues?: unknown }).issues) ||
+    (data as { sectionId?: unknown }).sectionId !== sectionId ||
+    (data as { checkId?: unknown }).checkId !== checkId
+  ) {
+    throw new CheckError("server", "검사 결과를 알아보지 못했어요.");
+  }
+  return (data as { issues: Issue[] }).issues;
+}
+
+// ---------------------------------------------------------------------------
+// 평가 · 저장 · 피드백 · Word
+// ---------------------------------------------------------------------------
+
 /** 이슈 하나가 맞았는지 평가한다. 계약상 서버 값은 up/down이다. */
-export async function rateIssue(
-  checkId: string,
-  issueId: string,
-  rating: Rating,
-): Promise<void> {
+export async function rateIssue(checkId: string, issueId: string, rating: Rating): Promise<void> {
   if (USE_MOCK) return delay(300);
   await postJson("/api/rating", {
     checkId,
@@ -220,22 +374,77 @@ export async function rateIssue(
   });
 }
 
-/** 메모가 달린 Word 파일을 받는다. */
-export async function exportWord(checkId: string): Promise<Blob> {
+/**
+ * Word에 넣을 이슈 ID: 전체 이슈 중 "틀린 지적"으로 표시한 것만 뺀 나머지.
+ * 저장(acceptedIssueIds)과 Word 메모에 같은 값을 쓴다.
+ */
+export function acceptedIssueIds(issues: Issue[], ratings: Record<string, Rating>): string[] {
+  return issues.filter((i) => ratings[i.id] !== "wrong").map((i) => i.id);
+}
+
+/** 합친 검사 결과와 받아들인 이슈를 저장한다. */
+export async function saveCheck(
+  checkId: string,
+  issues: Issue[],
+  accepted: string[],
+): Promise<void> {
+  if (USE_MOCK) return delay(300);
+  const body: SaveRequest = { checkId, issues, acceptedIssueIds: accepted };
+  // Word를 받는 중이므로 로그인 화면으로 옮겨 가지 않고 오류만 던진다.
+  await postJson("/api/save", body, { on401: "throw" });
+}
+
+/** 이 탭에 원본 정리본이 남아 있어 Word를 만들 수 있는지 (새로고침하면 사라진다) */
+export function canExportWord(checkId: string): boolean {
+  if (USE_MOCK) return true;
+  return current !== null && current.checkId === checkId;
+}
+
+export interface WordExport {
+  blob: Blob;
+  fileName: string;
+  /** 문단 위치를 찾지 못해 첫 문단 메모에 모은 이슈 수 */
+  notFoundCount: number;
+}
+
+/**
+ * 메모가 달린 Word 파일을 만든다(브라우저에서, C의 lib/export).
+ * docx는 원본에 메모만 달고, PDF/TXT는 정리본 문단으로 새 docx를 만들어 메모를 단다.
+ */
+export async function exportWord(checkId: string, issues: Issue[]): Promise<WordExport> {
   if (USE_MOCK) {
     await delay(800);
-    return base64ToBlob(MOCK_DOCX_BASE64, DOCX_MIME);
+    return {
+      blob: base64ToBlob(MOCK_DOCX_BASE64, DOCX_MIME),
+      fileName: "예시_메모.docx",
+      notFoundCount: 0,
+    };
   }
-  // Word 출력은 브라우저 쪽 lib/export(C 담당)에서 만든다. 함수가 나오면 연결한다.
-  void checkId;
-  throw notReady("Word 받기");
+  if (!canExportWord(checkId)) {
+    throw new CheckError(
+      "other",
+      "원본 정리본이 이 탭에 남아 있지 않아요. 파일을 다시 올려 검사하면 Word를 받을 수 있어요.",
+    );
+  }
+  const session = current!;
+  // jszip이 커서 누를 때만 불러온다.
+  const { annotateDocxWithReport, buildAnnotatedDocxWithReport } = await import("@/lib/export");
+  try {
+    const { blob, report } = session.docx
+      ? await annotateDocxWithReport(session.docx, issues)
+      : await buildAnnotatedDocxWithReport(session.note.paragraphs, issues);
+    return {
+      blob,
+      fileName: `${baseName(session.note.fileName)}_메모.docx`,
+      notFoundCount: report.notFound.length,
+    };
+  } catch {
+    throw new CheckError("other", "Word 파일을 만들지 못했어요. 잠시 뒤 다시 눌러 주세요.");
+  }
 }
 
 /** 서비스 전반 피드백을 보낸다. */
-export async function sendFeedback(
-  checkId: string | null,
-  text: string,
-): Promise<void> {
+export async function sendFeedback(checkId: string | null, text: string): Promise<void> {
   if (USE_MOCK) return delay(300);
   await postJson("/api/feedback", { checkId, message: text });
 }
@@ -246,22 +455,25 @@ export async function sendFeedback(
 
 /** 요청 하나를 기다리는 최대 시간 */
 const REQUEST_TIMEOUT_MS = 60_000;
+/** /api/check는 강의록 전체를 보내 Claude가 읽으므로 더 기다린다. */
+const CHECK_TIMEOUT_MS = 150_000;
 
 interface PostOptions {
   /**
    * 401(로그인이 끝남)일 때:
-   *   "redirect" (기본) 현재 주소를 기억하고 바로 로그인 화면으로 보낸다.
+   *   "redirect" (기본) 현재 주소로 돌아오도록 바로 로그인 화면으로 보낸다.
    *   "throw"           보내지 않고 CheckError("unauthorized")만 던진다.
    *                     화면이 안내를 먼저 보여 준 뒤 goToLogin()을 부른다. (검사 시작·단원 검사)
    * 어느 쪽이든 오류는 던지므로 부른 쪽의 다음 코드는 실행되지 않는다.
    */
   on401?: "redirect" | "throw";
+  timeoutMs?: number;
 }
 
 async function postJson(
   url: string,
   body: unknown,
-  { on401 = "redirect" }: PostOptions = {},
+  { on401 = "redirect", timeoutMs = REQUEST_TIMEOUT_MS }: PostOptions = {},
 ): Promise<unknown> {
   let res: Response;
   try {
@@ -269,7 +481,7 @@ async function postJson(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
     if (error instanceof DOMException && error.name === "TimeoutError") {
@@ -306,6 +518,7 @@ function kindFromStatus(status: number): CheckErrorKind {
 
 const RESULT_KEY = "based-model:check-result";
 const LECTURE_KEY = "based-model:lecture";
+const RATINGS_KEY = "based-model:ratings";
 
 /** 강의록에서 읽은 글자. 원본 파일은 저장하지 않는다. */
 export interface SavedLecture {
@@ -359,6 +572,16 @@ export function loadDemoResult(): SavedCheck {
   return { result: result as CheckResult, failedSections: [] };
 }
 
+/** 이슈별 평가. 새로고침해도 "틀린 지적" 표시가 남도록 검사별로 둔다. */
+export function loadRatings(checkId: string): Record<string, Rating> {
+  const saved = readStorage<{ checkId: string; ratings: Record<string, Rating> }>(RATINGS_KEY);
+  return saved && saved.checkId === checkId && saved.ratings ? saved.ratings : {};
+}
+
+export function saveRatings(checkId: string, ratings: Record<string, Rating>): boolean {
+  return writeStorage(RATINGS_KEY, { checkId, ratings });
+}
+
 export function saveLecture(lecture: SavedLecture): boolean {
   return writeStorage(LECTURE_KEY, lecture);
 }
@@ -375,10 +598,6 @@ export function clearLecture(): void {
   }
 }
 
-function notReady(what: string): Error {
-  return new Error(`${what} 기능은 아직 준비되지 않았어요.`);
-}
-
 // ---------------------------------------------------------------------------
 // mock
 // ---------------------------------------------------------------------------
@@ -386,7 +605,7 @@ function notReady(what: string): Error {
 const MOCK_ISSUES = mockResult.issues as Issue[];
 
 /** mock issues를 section 이름 순서대로 묶어 s01, s02 … 단원을 만든다. */
-function buildMockSections(): { info: SectionInfo; issues: Issue[] }[] {
+function buildMockSections(): { id: string; title: string; issues: Issue[] }[] {
   const groups = new Map<string, Issue[]>();
   for (const issue of MOCK_ISSUES) {
     const list = groups.get(issue.section) ?? [];
@@ -394,49 +613,53 @@ function buildMockSections(): { info: SectionInfo; issues: Issue[] }[] {
     groups.set(issue.section, list);
   }
   return [...groups.entries()].map(([title, issues], index) => ({
-    info: { sectionId: sectionIdAt(index), title },
+    id: sectionIdAt(index),
+    title,
     issues,
   }));
 }
 
-async function mockStartCheck(): Promise<StartCheckResult> {
+async function mockStartSession(
+  file: File,
+  pages: ExtractedPage[],
+  lectureName: string,
+): Promise<CheckSession> {
   await delay(500);
+  const sections = buildMockSections();
   return {
     checkId: `mock-${Date.now()}`,
-    sections: buildMockSections().map((s) => s.info),
+    outline: sections.map(({ id, title }) => ({ id, title })),
+    members: new Map(sections.map((s) => [s.id, []])),
+    note: { fileName: file.name, format: noteFormatOf(file.name), paragraphs: [] },
+    lecture: { fileName: lectureName, pages: toLecturePages(pages) },
+    docx: null,
   };
 }
 
-async function mockCheckSection({
-  checkId,
-  sectionId,
-  outline,
-}: SectionPayload): Promise<Issue[]> {
+async function mockCheckSection(session: CheckSession, sectionId: string): Promise<Issue[]> {
   await delay(1000 + Math.random() * 1000);
-  // 실제 서버처럼 함께 받은 outline에서 단원 위치를 찾는다.
-  const index = outline.findIndex((item) => item.id === sectionId);
-  const section = buildMockSections().find((s) => s.info.sectionId === sectionId);
+  const index = session.outline.findIndex((item) => item.id === sectionId);
+  const section = buildMockSections().find((s) => s.id === sectionId);
   if (index === -1 || !section) throw new CheckError("other", "없는 단원이에요.");
 
   // 주소에 ?fail=2가 있으면 2번째 단원을 실패시킨다.
   //   &reason=timeout|network|500|429  오류 종류 (기본 500)
-  //   &always=1                        다시 검사해도 계속 실패 (기본은 한 번만 실패)
+  //   &times=N                         N번 실패한 뒤 성공 (기본 1: 자동 재시도로 살아남는다)
+  //   &always=1                        다시 검사해도 계속 실패
   const params = new URLSearchParams(window.location.search);
   const fail = params.get("fail");
-  const key = `${checkId}:${sectionId}`;
-  if (
-    fail !== null &&
-    Number(fail) === index + 1 &&
-    (params.get("always") === "1" || !mockFailedOnce.has(key))
-  ) {
-    mockFailedOnce.add(key);
+  const key = `${session.checkId}:${sectionId}`;
+  const times = params.get("always") === "1" ? Infinity : Number(params.get("times") ?? "1");
+  const failedSoFar = mockFailCount.get(key) ?? 0;
+  if (fail !== null && Number(fail) === index + 1 && failedSoFar < times) {
+    mockFailCount.set(key, failedSoFar + 1);
     const kind = MOCK_FAIL_REASONS[params.get("reason") ?? "500"] ?? "server";
     throw new CheckError(kind, "이 단원을 검사하지 못했어요. (mock 실패)");
   }
   return section.issues;
 }
 
-const mockFailedOnce = new Set<string>();
+const mockFailCount = new Map<string, number>();
 
 const MOCK_FAIL_REASONS: Record<string, CheckErrorKind> = {
   timeout: "timeout",

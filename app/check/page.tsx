@@ -11,18 +11,19 @@ import {
   checkSection,
   clearLecture as clearSavedLecture,
   errorKindOf,
-  getStartHref,
+  extractPages,
   goToLogin,
   isLoggedIn,
+  isRetryable,
   loadLecture,
+  loginHref,
   saveCheckResult,
   saveLecture,
   startCheck,
+  CheckError,
   type SavedLecture,
   type SectionInfo,
 } from "@/lib/client/api";
-// A의 extractPages가 나오면 이 한 줄만 "@/lib/client/extractPages"로 바꾼다.
-import { extractPages } from "@/lib/client/extractPages.mock";
 import type { CheckResult, Issue } from "@/shared/types";
 
 const SUMMARY_EXTS = [".docx", ".pdf", ".txt"];
@@ -30,8 +31,10 @@ const LECTURE_EXTS = [".pdf"];
 // 원본 파일은 서버로 보내지 않고 브라우저에서 글자만 뽑으므로 넉넉하게 둔다.
 const SUMMARY_MAX_MB = 20;
 const SUMMARY_MAX_BYTES = SUMMARY_MAX_MB * 1024 * 1024;
-/** 동시에 검사할 단원 수 */
+/** 첫 단원 다음부터 동시에 검사할 단원 수 */
 const CONCURRENCY = 2;
+/** 시간 초과·네트워크·서버 오류일 때 자동으로 다시 시도하는 횟수 (계약: 1번까지만) */
+const AUTO_RETRIES = 1;
 /** 401 안내를 읽을 시간을 두고 로그인 화면으로 옮겨 간다. */
 const LOGIN_REDIRECT_DELAY_MS = 2500;
 
@@ -69,9 +72,20 @@ function hasExt(file: File, exts: string[]): boolean {
   return exts.some((ext) => name.endsWith(ext));
 }
 
-/** 단원 순서대로 이슈를 합쳐 결과 하나로 만든다. */
+/**
+ * 단원 순서대로 이슈를 합쳐 결과 하나로 만든다.
+ * sourcePage + concept가 같은 이슈는 중복으로 보고 처음 것만 남긴 뒤 summary를 다시 센다.
+ */
 function mergeResult(run: Run, issuesBySection: Map<string, Issue[]>): CheckResult {
-  const issues = run.sections.flatMap((s) => issuesBySection.get(s.sectionId) ?? []);
+  const seen = new Set<string>();
+  const issues = run.sections
+    .flatMap((s) => issuesBySection.get(s.sectionId) ?? [])
+    .filter((issue) => {
+      const key = `${issue.sourcePage}\u0000${issue.concept.trim()}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
   const summary = { essential: 0, supplement: 0, optional: 0 };
   for (const issue of issues) summary[issue.category]++;
   return { checkId: run.checkId, status: "done", summary, issues };
@@ -131,6 +145,7 @@ export default function CheckPage() {
   useEffect(() => {
     const saved = loadLecture();
     if (saved) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- 브라우저 저장값을 처음 한 번 읽는다.
       setLecture((current) =>
         current.kind === "idle" ? { kind: "ready", lecture: saved } : current,
       );
@@ -205,32 +220,40 @@ export default function CheckPage() {
     }
   }
 
-  async function checkOne(target: Run, sectionId: string, seq: number) {
+  /** 단원 하나를 검사한다. retries만큼 잠깐 뒤 다시 하면 될 오류는 조용히 다시 시도한다. */
+  async function checkOne(target: Run, sectionId: string, seq: number, retries: number) {
     setStates((prev) => ({ ...prev, [sectionId]: { kind: "running" } }));
-    try {
-      const issues = await checkSection(target.checkId, sectionId);
-      if (seq !== runSeq.current) return;
-      issuesRef.current.set(sectionId, issues);
-      setStates((prev) => ({ ...prev, [sectionId]: { kind: "done" } }));
-    } catch (error) {
-      if (seq !== runSeq.current) return;
-      if (errorKindOf(error) === "unauthorized") {
-        handleAuthExpired();
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const issues = await checkSection(target.checkId, sectionId);
+        if (seq !== runSeq.current) return;
+        issuesRef.current.set(sectionId, issues);
+        setStates((prev) => ({ ...prev, [sectionId]: { kind: "done" } }));
+        return;
+      } catch (error) {
+        if (seq !== runSeq.current) return;
+        const kind = errorKindOf(error);
+        if (kind === "unauthorized") {
+          handleAuthExpired();
+          return;
+        }
+        if (attempt < retries && isRetryable(kind)) continue;
+        setStates((prev) => ({ ...prev, [sectionId]: { kind: "failed", errorKind: kind } }));
         return;
       }
-      setStates((prev) => ({
-        ...prev,
-        [sectionId]: { kind: "failed", errorKind: errorKindOf(error) },
-      }));
     }
   }
 
+  /** 첫 단원은 혼자 보내고(서버가 강의록 캐시를 먼저 만들게), 끝나면 나머지를 동시에 보낸다. */
   async function runAll(target: Run, seq: number) {
-    const queue = target.sections.map((s) => s.sectionId);
+    const [first, ...rest] = target.sections.map((s) => s.sectionId);
+    if (first === undefined) return;
+    await checkOne(target, first, seq, AUTO_RETRIES);
+    const queue = rest;
     async function worker() {
       while (queue.length > 0 && seq === runSeq.current) {
         const sectionId = queue.shift()!;
-        await checkOne(target, sectionId, seq);
+        await checkOne(target, sectionId, seq, AUTO_RETRIES);
       }
     }
     await Promise.all(Array.from({ length: CONCURRENCY }, worker));
@@ -238,12 +261,12 @@ export default function CheckPage() {
 
   async function handleStart() {
     if (!summaryFile || lecture.kind !== "ready") return;
-    if (!isLoggedIn()) {
-      router.push(getStartHref());
-      return;
-    }
     setStart({ kind: "starting" });
     const seq = ++runSeq.current;
+    if (!(await isLoggedIn())) {
+      if (seq === runSeq.current) router.push(loginHref("/check"));
+      return;
+    }
     try {
       const result = await startCheck(
         summaryFile,
@@ -271,14 +294,15 @@ export default function CheckPage() {
       }
       setStart({
         kind: "error",
-        message: error instanceof Error ? error.message : MSG.other,
+        message: error instanceof CheckError ? error.message : MSG.other,
       });
     }
   }
 
   function handleRetry(sectionId: string) {
     if (!run || authExpired) return;
-    void checkOne(run, sectionId, runSeq.current);
+    // 사용자가 누른 다시 검사는 한 번만 보낸다. (자동 재시도는 처음 검사에서만)
+    void checkOne(run, sectionId, runSeq.current, 0);
   }
 
   function handleBack() {

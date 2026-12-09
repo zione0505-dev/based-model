@@ -1,0 +1,611 @@
+// 명세: docs/specs/paragraphs.md
+// 테스트용 docx는 실제 학습자료를 쓰지 않고 아래 헬퍼로 직접 만든다.
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { strToU8, zipSync } from "fflate";
+import { describe, expect, it } from "vitest";
+import {
+  splitDocxParagraphs,
+  splitTextParagraphs,
+  type Paragraph,
+} from "../shared/paragraphs";
+
+// ---------------------------------------------------------------------------
+// 테스트용 docx 생성 헬퍼
+// ---------------------------------------------------------------------------
+
+const NS = [
+  'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"',
+  'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"',
+  'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"',
+  'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"',
+  'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"',
+  'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"',
+  'xmlns:v="urn:schemas-microsoft-com:vml"',
+  'mc:Ignorable="w14"',
+].join(" ");
+
+const CONTENT_TYPES =
+  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+  '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+  '<Default Extension="xml" ContentType="application/xml"/>' +
+  '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' +
+  "</Types>";
+
+function documentXml(body: string): string {
+  return (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    `<w:document ${NS}><w:body>${body}<w:sectPr/></w:body></w:document>`
+  );
+}
+
+function toArrayBuffer(u8: Uint8Array): ArrayBuffer {
+  const ab = new ArrayBuffer(u8.byteLength);
+  new Uint8Array(ab).set(u8);
+  return ab;
+}
+
+/** 파일 이름 → 내용(문자열)으로 zip을 만들어 ArrayBuffer로 반환 */
+function makeZip(files: Record<string, string>): ArrayBuffer {
+  const entries: Record<string, Uint8Array> = {};
+  for (const [name, content] of Object.entries(files)) {
+    entries[name] = strToU8(content);
+  }
+  return toArrayBuffer(zipSync(entries));
+}
+
+/** w:body 내용으로 최소 docx를 만든다. extra로 다른 파트를 추가할 수 있다. */
+function makeDocx(body: string, extra: Record<string, string> = {}): ArrayBuffer {
+  return makeZip({
+    "[Content_Types].xml": CONTENT_TYPES,
+    "word/document.xml": documentXml(body),
+    ...extra,
+  });
+}
+
+/** 텍스트 한 런짜리 문단. 빈 문자열이면 런 없는 빈 문단 */
+function p(text: string): string {
+  if (text === "") return "<w:p/>";
+  return `<w:p><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`;
+}
+
+function tc(...paras: string[]): string {
+  return `<w:tc><w:tcPr/>${paras.join("")}</w:tc>`;
+}
+
+function tr(...cells: string[]): string {
+  return `<w:tr>${cells.join("")}</w:tr>`;
+}
+
+function tbl(...rows: string[]): string {
+  return `<w:tbl><w:tblPr/><w:tblGrid/>${rows.join("")}</w:tbl>`;
+}
+
+/** 글상자(DrawingML) 런. 안에 문단들을 담는다 */
+function textboxRun(...paras: string[]): string {
+  return (
+    "<w:r><w:drawing><wp:anchor><a:graphic><a:graphicData>" +
+    "<wps:wsp><wps:txbx><w:txbxContent>" +
+    paras.join("") +
+    "</w:txbxContent></wps:txbx></wps:wsp>" +
+    "</a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>"
+  );
+}
+
+/** Choice(DrawingML 글상자) + Fallback(VML 글상자)을 함께 가진 런 */
+function alternateTextboxRun(...paras: string[]): string {
+  return (
+    '<w:r><mc:AlternateContent><mc:Choice Requires="wps">' +
+    "<w:drawing><wp:anchor><a:graphic><a:graphicData>" +
+    "<wps:wsp><wps:txbx><w:txbxContent>" +
+    paras.join("") +
+    "</w:txbxContent></wps:txbx></wps:wsp>" +
+    "</a:graphicData></a:graphic></wp:anchor></w:drawing>" +
+    "</mc:Choice><mc:Fallback>" +
+    "<w:pict><v:shape><v:textbox><w:txbxContent>" +
+    paras.join("") +
+    "</w:txbxContent></v:textbox></v:shape></w:pict>" +
+    "</mc:Fallback></mc:AlternateContent></w:r>"
+  );
+}
+
+function ids(ps: Paragraph[]): string[] {
+  return ps.map((x) => x.id);
+}
+
+function texts(ps: Paragraph[]): string[] {
+  return ps.map((x) => x.text);
+}
+
+// ---------------------------------------------------------------------------
+// 4.1 공통
+// ---------------------------------------------------------------------------
+
+describe("R-P-01 공개 인터페이스", () => {
+  it("splitDocxParagraphs와 splitTextParagraphs를 export하고 Paragraph 형태를 반환한다", async () => {
+    expect(typeof splitDocxParagraphs).toBe("function");
+    expect(typeof splitTextParagraphs).toBe("function");
+
+    const docxResult = splitDocxParagraphs(makeDocx(p("가")));
+    expect(docxResult).toBeInstanceOf(Promise);
+    const fromDocx: Paragraph[] = await docxResult;
+    const fromText: Paragraph[] = splitTextParagraphs("가");
+
+    for (const para of [...fromDocx, ...fromText]) {
+      expect(Object.keys(para).sort()).toEqual(["id", "isEmpty", "text"]);
+      expect(typeof para.id).toBe("string");
+      expect(typeof para.text).toBe("string");
+      expect(typeof para.isEmpty).toBe("boolean");
+    }
+  });
+});
+
+describe("R-P-02 ID 형식", () => {
+  it("txt: p001부터 3자리 0채움, 1000번째부터 p1000, p1001", () => {
+    const input = Array.from({ length: 1001 }, (_, i) => `문단${i + 1}`).join("\n\n");
+    const result = splitTextParagraphs(input);
+    expect(result).toHaveLength(1001);
+    expect(result[0].id).toBe("p001");
+    expect(result[9].id).toBe("p010");
+    expect(result[98].id).toBe("p099");
+    expect(result[99].id).toBe("p100");
+    expect(result[998].id).toBe("p999");
+    expect(result[999].id).toBe("p1000");
+    expect(result[1000].id).toBe("p1001");
+    expect(result.every((x) => /^p\d{3,}$/.test(x.id))).toBe(true);
+  });
+
+  it("docx: 같은 형식을 쓰고 하이픈이 없다", async () => {
+    const body = Array.from({ length: 1001 }, (_, i) => p(`문단${i + 1}`)).join("");
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(result).toHaveLength(1001);
+    expect(result[0].id).toBe("p001");
+    expect(result[998].id).toBe("p999");
+    expect(result[999].id).toBe("p1000");
+    expect(result[1000].id).toBe("p1001");
+    expect(result.some((x) => x.id.includes("-"))).toBe(false);
+  });
+});
+
+describe("R-P-03 같은 입력이면 같은 결과 (시나리오 7)", () => {
+  it("docx: 같은 버퍼를 두 번 넣으면 결과가 완전히 같다", async () => {
+    const buf = makeDocx(
+      p("앞") + tbl(tr(tc(p("A1-1"), p("A1-2")), tc(p("B1")))) + p("") + p("뒤"),
+    );
+    const first = await splitDocxParagraphs(buf);
+    const second = await splitDocxParagraphs(buf);
+    expect(second).toEqual(first);
+    expect(JSON.stringify(second)).toBe(JSON.stringify(first));
+  });
+
+  it("docx: 같은 내용으로 따로 만든 버퍼도 결과가 같다", async () => {
+    const body = p("가") + p("") + p("나");
+    const first = await splitDocxParagraphs(makeDocx(body));
+    const second = await splitDocxParagraphs(makeDocx(body));
+    expect(JSON.stringify(second)).toBe(JSON.stringify(first));
+  });
+
+  it("txt: 같은 문자열을 두 번 넣으면 결과가 완전히 같다", () => {
+    const input = "\n가\r\n\r\n나\n다\n\n\n라\n";
+    const first = splitTextParagraphs(input);
+    const second = splitTextParagraphs(input);
+    expect(second).toEqual(first);
+    expect(JSON.stringify(second)).toBe(JSON.stringify(first));
+  });
+});
+
+describe("R-P-04 ID는 위치로만 정함 (시나리오 3)", () => {
+  it("docx: '심박출량'이 두 번 나와도 ID가 다르다", async () => {
+    const result = await splitDocxParagraphs(
+      makeDocx(p("심박출량") + p("일회박출량") + p("심박출량")),
+    );
+    expect(result).toEqual([
+      { id: "p001", text: "심박출량", isEmpty: false },
+      { id: "p002", text: "일회박출량", isEmpty: false },
+      { id: "p003", text: "심박출량", isEmpty: false },
+    ]);
+  });
+
+  it("txt: '심박출량'이 두 번 나와도 ID가 다르다", () => {
+    const result = splitTextParagraphs("심박출량\n\n일회박출량\n\n심박출량");
+    expect(ids(result)).toEqual(["p001", "p002", "p003"]);
+    expect(result[0].text).toBe("심박출량");
+    expect(result[2].text).toBe("심박출량");
+  });
+});
+
+describe("R-P-05 브라우저·Node 공용 API만 사용", () => {
+  const source = readFileSync(
+    fileURLToPath(new URL("../shared/paragraphs.ts", import.meta.url)),
+    "utf8",
+  );
+  // 주석은 검사에서 뺀다
+  const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+
+  it("Node 전용 모듈·전역(fs, path, Buffer, require, process)을 쓰지 않는다", () => {
+    expect(code).not.toMatch(/from\s+["'](node:)?(fs|path|buffer|os|stream|util)["']/);
+    expect(code).not.toMatch(/\bBuffer\b/);
+    expect(code).not.toMatch(/\brequire\s*\(/);
+    expect(code).not.toMatch(/\bprocess\./);
+  });
+
+  it("브라우저 전용 전역(window, 전역 DOMParser)을 쓰지 않는다", () => {
+    expect(code).not.toMatch(/\bwindow\b/);
+    if (/\bDOMParser\b/.test(code)) {
+      expect(code).toMatch(/import\s*\{[^}]*\bDOMParser\b[^}]*\}\s*from\s*["']@xmldom\/xmldom["']/);
+    }
+  });
+
+  it("외부 import는 fflate와 @xmldom/xmldom뿐이다", () => {
+    const imports = [...code.matchAll(/from\s+["']([^"']+)["']/g)].map((m) => m[1]);
+    for (const mod of imports) {
+      expect(["fflate", "@xmldom/xmldom"]).toContain(mod);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4.2 docx
+// ---------------------------------------------------------------------------
+
+describe("R-P-10 document.xml만 읽음", () => {
+  it("머리글·바닥글·각주·미주·메모 파트의 문단은 포함하지 않는다", async () => {
+    const part = (root: string, text: string) =>
+      `<?xml version="1.0" encoding="UTF-8"?><w:${root} ${NS}>${p(text)}</w:${root}>`;
+    const buf = makeDocx(p("본문"), {
+      "word/header1.xml": part("hdr", "머리글"),
+      "word/footer1.xml": part("ftr", "바닥글"),
+      "word/footnotes.xml": part("footnotes", "각주"),
+      "word/endnotes.xml": part("endnotes", "미주"),
+      "word/comments.xml": part("comments", "메모"),
+    });
+    const result = await splitDocxParagraphs(buf);
+    expect(result).toEqual([{ id: "p001", text: "본문", isEmpty: false }]);
+  });
+});
+
+describe("R-P-11 w:body 안 모든 w:p를 문서 순서대로 (시나리오 2)", () => {
+  it("표 앞 문단 → 2x2 표(한 셀에 문단 2개) → 표 뒤 문단", async () => {
+    const body =
+      p("표 앞") +
+      tbl(tr(tc(p("A1-1"), p("A1-2")), tc(p("B1"))), tr(tc(p("A2")), tc(p("B2")))) +
+      p("표 뒤");
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(result.map((x) => [x.id, x.text])).toEqual([
+      ["p001", "표 앞"],
+      ["p002", "A1-1"],
+      ["p003", "A1-2"],
+      ["p004", "B1"],
+      ["p005", "A2"],
+      ["p006", "B2"],
+      ["p007", "표 뒤"],
+    ]);
+  });
+
+  it("중첩 표 안 문단도 문서 순서대로 포함한다", async () => {
+    const inner = tbl(tr(tc(p("안쪽1")), tc(p("안쪽2"))));
+    const body =
+      p("앞") +
+      tbl(tr(tc(p("바깥셀 위"), inner, p("바깥셀 아래")), tc(p("옆셀")))) +
+      p("뒤");
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(texts(result)).toEqual(["앞", "바깥셀 위", "안쪽1", "안쪽2", "바깥셀 아래", "옆셀", "뒤"]);
+    expect(ids(result)).toEqual(["p001", "p002", "p003", "p004", "p005", "p006", "p007"]);
+  });
+
+  it("콘텐츠 컨트롤(w:sdt) 안 문단도 포함한다", async () => {
+    const body =
+      p("앞") + `<w:sdt><w:sdtPr/><w:sdtContent>${p("컨트롤 안")}</w:sdtContent></w:sdt>` + p("뒤");
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(texts(result)).toEqual(["앞", "컨트롤 안", "뒤"]);
+  });
+});
+
+describe("R-P-12 빈 문단도 번호를 받음 (시나리오 1)", () => {
+  it('"가", "", "나" → p001 가, p002 빈 문단, p003 나', async () => {
+    const result = await splitDocxParagraphs(makeDocx(p("가") + p("") + p("나")));
+    expect(result).toEqual([
+      { id: "p001", text: "가", isEmpty: false },
+      { id: "p002", text: "", isEmpty: true },
+      { id: "p003", text: "나", isEmpty: false },
+    ]);
+  });
+
+  it("공백뿐인 문단과 문단 속성만 있는 문단도 건너뛰지 않는다", async () => {
+    const body = p("가") + p("   ") + '<w:p><w:pPr><w:jc w:val="center"/></w:pPr></w:p>' + p("나");
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(ids(result)).toEqual(["p001", "p002", "p003", "p004"]);
+    expect(result[3].text).toBe("나");
+  });
+});
+
+describe("R-P-13 w14:paraId를 ID로 쓰지 않음", () => {
+  it("paraId 값·유무와 관계없이 위치로 번호를 매긴다", async () => {
+    const body =
+      '<w:p w14:paraId="0000000B" w14:textId="77777777"><w:r><w:t>첫째</w:t></w:r></w:p>' +
+      "<w:p><w:r><w:t>둘째</w:t></w:r></w:p>" +
+      '<w:p w14:paraId="0000000A" w14:textId="77777777"><w:r><w:t>셋째</w:t></w:r></w:p>';
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(result.map((x) => [x.id, x.text])).toEqual([
+      ["p001", "첫째"],
+      ["p002", "둘째"],
+      ["p003", "셋째"],
+    ]);
+  });
+});
+
+describe("R-P-14 w:t 이어붙이기", () => {
+  it("여러 런의 w:t를 순서대로 이어붙이고 trim하지 않는다", async () => {
+    const body =
+      '<w:p><w:r><w:t xml:space="preserve">  심박</w:t></w:r>' +
+      '<w:r><w:rPr><w:b/></w:rPr><w:t>출</w:t><w:t xml:space="preserve">량  </w:t></w:r></w:p>';
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(result).toEqual([{ id: "p001", text: "  심박출량  ", isEmpty: false }]);
+  });
+
+  it("하이퍼링크 안 런의 글자도 포함한다", async () => {
+    const body =
+      '<w:p><w:r><w:t xml:space="preserve">참고: </w:t></w:r>' +
+      '<w:hyperlink w:anchor="x"><w:r><w:t>링크</w:t></w:r></w:hyperlink></w:p>';
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(result[0].text).toBe("참고: 링크");
+  });
+
+  it("중첩된 w:p(글상자)의 글자는 바깥 문단에 넣지 않고, 바깥 문단이 먼저 번호를 받는다", async () => {
+    const body =
+      "<w:p><w:r><w:t>바깥</w:t></w:r>" +
+      textboxRun(p("안쪽")) +
+      "<w:r><w:t>끝</w:t></w:r></w:p>" +
+      p("다음");
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(result.map((x) => [x.id, x.text])).toEqual([
+      ["p001", "바깥끝"],
+      ["p002", "안쪽"],
+      ["p003", "다음"],
+    ]);
+  });
+});
+
+describe("R-P-15 탭·줄바꿈 변환 (시나리오 4)", () => {
+  it("w:tab → \\t, w:br·w:cr → \\n", async () => {
+    const body =
+      "<w:p><w:r><w:t>가</w:t><w:tab/><w:t>나</w:t><w:br/><w:t>다</w:t>" +
+      '<w:cr/><w:t>라</w:t><w:br w:type="page"/><w:t>마</w:t></w:r></w:p>';
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(result[0].text).toBe("가\t나\n다\n라\n마");
+  });
+
+  it("문단 속성의 탭 정지 정의(w:pPr/w:tabs/w:tab)는 텍스트로 바꾸지 않는다", async () => {
+    const body =
+      '<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/><w:tab w:val="right" w:pos="9000"/></w:tabs></w:pPr>' +
+      "<w:r><w:t>제목</w:t><w:tab/><w:t>12</w:t></w:r></w:p>";
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(result[0].text).toBe("제목\t12");
+  });
+});
+
+describe("R-P-16 삭제된 글자 제외, 삽입된 글자 포함 (시나리오 4)", () => {
+  it("w:delText는 빼고 w:ins 안 w:t는 넣는다", async () => {
+    const body =
+      "<w:p><w:r><w:t>심박</w:t></w:r>" +
+      '<w:del w:id="1" w:author="t"><w:r><w:delText>삭제됨</w:delText></w:r></w:del>' +
+      '<w:ins w:id="2" w:author="t"><w:r><w:t>출량</w:t></w:r></w:ins></w:p>';
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(result).toEqual([{ id: "p001", text: "심박출량", isEmpty: false }]);
+  });
+
+  it("필드 코드(w:instrText, w:delInstrText)는 텍스트로 쓰지 않는다", async () => {
+    const body =
+      "<w:p><w:r><w:t xml:space=\"preserve\">쪽 </w:t></w:r>" +
+      '<w:r><w:fldChar w:fldCharType="begin"/></w:r>' +
+      '<w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>' +
+      '<w:del w:id="3" w:author="t"><w:r><w:delInstrText> NUMPAGES </w:delInstrText></w:r></w:del>' +
+      '<w:r><w:fldChar w:fldCharType="separate"/></w:r>' +
+      "<w:r><w:t>3</w:t></w:r>" +
+      '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>';
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(result[0].text).toBe("쪽 3");
+  });
+
+  it("글자가 모두 삭제된 문단도 번호를 받고 isEmpty가 true다", async () => {
+    const body =
+      p("가") +
+      '<w:p><w:del w:id="4" w:author="t"><w:r><w:delText>지운 문단</w:delText></w:r></w:del></w:p>' +
+      p("나");
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(result[1]).toEqual({ id: "p002", text: "", isEmpty: true });
+    expect(result[2].id).toBe("p003");
+  });
+});
+
+describe("R-P-17 isEmpty 판정", () => {
+  it("빈 문자열·공백·탭·전각 공백뿐이면 true, 글자가 있으면 false", async () => {
+    const body =
+      p("") +
+      p("   ") +
+      "<w:p><w:r><w:tab/></w:r></w:p>" +
+      "<w:p><w:r><w:br/></w:r></w:p>" +
+      p("　") +
+      p(" 가 ");
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(result.map((x) => x.isEmpty)).toEqual([true, true, true, true, true, false]);
+    expect(texts(result)).toEqual(["", "   ", "\t", "\n", "　", " 가 "]);
+  });
+});
+
+describe("R-P-18 mc:AlternateContent는 Choice만 (시나리오 5)", () => {
+  it("Fallback 안 문단은 세지 않고 그 글자도 어디에도 넣지 않는다", async () => {
+    const body =
+      p("앞") +
+      "<w:p><w:r><w:t>그림 문단</w:t></w:r>" +
+      alternateTextboxRun(p("글상자1"), p("글상자2")) +
+      "</w:p>" +
+      p("뒤");
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(result.map((x) => [x.id, x.text])).toEqual([
+      ["p001", "앞"],
+      ["p002", "그림 문단"],
+      ["p003", "글상자1"],
+      ["p004", "글상자2"],
+      ["p005", "뒤"],
+    ]);
+  });
+
+  it("Fallback에만 있는 글자는 바깥 문단 text에 들어가지 않는다", async () => {
+    const body =
+      "<w:p><w:r><w:t>본문</w:t></w:r>" +
+      '<w:r><mc:AlternateContent><mc:Choice Requires="w14"><w:t>선택</w:t></mc:Choice>' +
+      "<mc:Fallback><w:t>대체</w:t></mc:Fallback></mc:AlternateContent></w:r></w:p>";
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(result).toEqual([{ id: "p001", text: "본문선택", isEmpty: false }]);
+  });
+});
+
+describe("R-P-19 글상자 안 문단 포함 [미정: C와 합의 필요]", () => {
+  it("w:txbxContent 안 문단도 번호를 받는다", async () => {
+    const body =
+      p("앞") + `<w:p>${textboxRun(p("글상자 첫 줄"), p(""), p("글상자 셋째 줄"))}</w:p>` + p("뒤");
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(result).toEqual([
+      { id: "p001", text: "앞", isEmpty: false },
+      { id: "p002", text: "", isEmpty: true },
+      { id: "p003", text: "글상자 첫 줄", isEmpty: false },
+      { id: "p004", text: "", isEmpty: true },
+      { id: "p005", text: "글상자 셋째 줄", isEmpty: false },
+      { id: "p006", text: "뒤", isEmpty: false },
+    ]);
+  });
+});
+
+describe("R-P-23 이동 추적: moveFrom 제외, moveTo 포함", () => {
+  it("이동 전 글자는 빼고 이동 후 글자는 넣으며 문단 번호는 그대로다", async () => {
+    const body =
+      '<w:p><w:moveFromRangeStart w:id="10" w:name="move1"/>' +
+      '<w:moveFrom w:id="11" w:author="t"><w:r><w:t>옮긴 문장</w:t></w:r></w:moveFrom>' +
+      '<w:moveFromRangeEnd w:id="10"/></w:p>' +
+      p("가운데") +
+      "<w:p><w:r><w:t xml:space=\"preserve\">앞 </w:t></w:r>" +
+      '<w:moveToRangeStart w:id="12" w:name="move1"/>' +
+      '<w:moveTo w:id="13" w:author="t"><w:r><w:t>옮긴 문장</w:t></w:r></w:moveTo>' +
+      '<w:moveToRangeEnd w:id="12"/></w:p>';
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(result).toEqual([
+      { id: "p001", text: "", isEmpty: true },
+      { id: "p002", text: "가운데", isEmpty: false },
+      { id: "p003", text: "앞 옮긴 문장", isEmpty: false },
+    ]);
+  });
+
+  it("한 문단 안에서 일부만 이동해도 moveFrom 글자만 빠진다", async () => {
+    const body =
+      "<w:p><w:r><w:t>남은</w:t></w:r>" +
+      '<w:moveFrom w:id="20" w:author="t"><w:r><w:t>떠난</w:t></w:r></w:moveFrom>' +
+      "<w:r><w:t>글자</w:t></w:r></w:p>";
+    const result = await splitDocxParagraphs(makeDocx(body));
+    expect(result).toEqual([{ id: "p001", text: "남은글자", isEmpty: false }]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4.3 docx 오류
+// ---------------------------------------------------------------------------
+
+describe("R-P-20 zip이 아닌 파일 (시나리오 8)", () => {
+  it("일반 텍스트 바이트 → 메시지에 zip이 들어간 오류", async () => {
+    const buf = toArrayBuffer(strToU8("이건 docx가 아니라 그냥 텍스트입니다."));
+    await expect(splitDocxParagraphs(buf)).rejects.toThrow(/zip/);
+  });
+
+  it("빈 ArrayBuffer → 메시지에 zip이 들어간 오류", async () => {
+    await expect(splitDocxParagraphs(new ArrayBuffer(0))).rejects.toThrow(/zip/);
+  });
+
+  it("zip 시그니처만 있고 깨진 파일 → 메시지에 zip이 들어간 오류", async () => {
+    const broken = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00, 0x01, 0x02]);
+    await expect(splitDocxParagraphs(toArrayBuffer(broken))).rejects.toThrow(/zip/);
+  });
+});
+
+describe("R-P-21 word/document.xml 없음", () => {
+  it("zip이지만 document.xml이 없으면 메시지에 word/document.xml이 들어간 오류", async () => {
+    const buf = makeZip({ "[Content_Types].xml": CONTENT_TYPES, "word/other.xml": "<x/>" });
+    await expect(splitDocxParagraphs(buf)).rejects.toThrow(/word\/document\.xml/);
+  });
+});
+
+describe("R-P-22 XML 파싱 실패 또는 w:body 없음", () => {
+  it("XML이 아닌 document.xml → 메시지에 document.xml이 들어간 오류", async () => {
+    const buf = makeZip({ "word/document.xml": "이건 XML이 아님" });
+    await expect(splitDocxParagraphs(buf)).rejects.toThrow(/document\.xml/);
+  });
+
+  it("태그가 깨진 document.xml → 메시지에 document.xml이 들어간 오류", async () => {
+    const buf = makeZip({
+      "word/document.xml": `<w:document ${NS}><w:body><w:p><w:r><w:t>가</w:r></w:p></w:body></w:document>`,
+    });
+    await expect(splitDocxParagraphs(buf)).rejects.toThrow(/document\.xml/);
+  });
+
+  it("w:body가 없는 document.xml → 메시지에 document.xml이 들어간 오류", async () => {
+    const buf = makeZip({ "word/document.xml": `<w:document ${NS}></w:document>` });
+    await expect(splitDocxParagraphs(buf)).rejects.toThrow(/document\.xml/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4.4 txt / PDF 텍스트 (시나리오 6)
+// ---------------------------------------------------------------------------
+
+describe("R-P-30 줄바꿈 통일", () => {
+  it("\\r\\n과 \\r을 \\n으로 바꾼다", () => {
+    const result = splitTextParagraphs("가\r\n나\r\n\r\n다\r라\r\r마");
+    expect(texts(result)).toEqual(["가\n나", "다\n라", "마"]);
+    expect(result.some((x) => x.text.includes("\r"))).toBe(false);
+  });
+});
+
+describe("R-P-31 공백만 있는 줄에서 분할", () => {
+  it("빈 줄 여러 개가 이어져도 한 번만 나눈다", () => {
+    const result = splitTextParagraphs("가\n\n\n\n나\n\n다");
+    expect(texts(result)).toEqual(["가", "나", "다"]);
+  });
+
+  it("공백·탭·전각 공백만 있는 줄도 구분 줄로 본다", () => {
+    const result = splitTextParagraphs("가\n   \n나\n\t\n 　 \n다");
+    expect(texts(result)).toEqual(["가", "나", "다"]);
+  });
+
+  it("빈 줄이 없으면 나누지 않는다", () => {
+    const result = splitTextParagraphs("가\n나\n다");
+    expect(texts(result)).toEqual(["가\n나\n다"]);
+  });
+});
+
+describe("R-P-32 문단 안 줄바꿈 유지, 문단 앞뒤만 trim", () => {
+  it("문단 앞뒤 공백만 자르고 안쪽 줄의 공백은 그대로 둔다", () => {
+    const result = splitTextParagraphs("   첫 줄  \n  둘째 줄   ");
+    expect(texts(result)).toEqual(["첫 줄  \n  둘째 줄"]);
+  });
+});
+
+describe("R-P-33 빈 문단을 만들지 않음", () => {
+  it("앞뒤 빈 줄은 문단이 되지 않고 isEmpty는 모두 false다", () => {
+    const result = splitTextParagraphs("\n\n  \n가\n\n나\n\n\n  \n");
+    expect(result).toEqual([
+      { id: "p001", text: "가", isEmpty: false },
+      { id: "p002", text: "나", isEmpty: false },
+    ]);
+  });
+
+  it("빈 문자열이나 공백뿐인 입력은 빈 배열", () => {
+    expect(splitTextParagraphs("")).toEqual([]);
+    expect(splitTextParagraphs(" \n\r\n\t\r ")).toEqual([]);
+  });
+});
+
+describe("R-P-34 txt ID는 p001부터", () => {
+  it("\\r\\n 입력에서도 p001부터 순서대로 번호를 매긴다", () => {
+    const result = splitTextParagraphs("\r\n\r\n가\r\n\r\n나\r\n\r\n다\r\n");
+    expect(ids(result)).toEqual(["p001", "p002", "p003"]);
+  });
+});
