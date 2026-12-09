@@ -6,10 +6,15 @@
 // 그리고 word/comments.xml, [Content_Types].xml, word/_rels/document.xml.rels를 만들거나 보강한다.
 
 import JSZip from "jszip";
-import { DOMParser, XMLSerializer, type Document, type Element } from "@xmldom/xmldom";
+import { DOMParser, XMLSerializer, type Document, type Element, type Node } from "@xmldom/xmldom";
 import type { Issue } from "../../shared/types";
-import { listDocxParagraphs, W_NS } from "./paragraphs";
+import { splitDocxParagraphs } from "../../shared/paragraphs";
 import { issueCommentLines, locateIssues, notFoundCommentLines, type LocatedIssue } from "./comments";
+
+export const W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+/** shared/paragraphs.ts와 같게 Strict 네임스페이스도 문단으로 본다 */
+const W_NS_ALL = new Set([W_NS, "http://purl.oclc.org/ooxml/wordprocessingml/main"]);
+const MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 
 export const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
@@ -46,14 +51,24 @@ export async function annotateDocxWithReport(
   issues: Issue[],
   options: AnnotateOptions = {},
 ): Promise<{ blob: Blob; report: AnnotateReport }> {
-  const zip = await JSZip.loadAsync(input);
-  const report = await annotateZip(zip, issues, options);
+  const source = toArrayBuffer(input);
+  const zip = await JSZip.loadAsync(source);
+  const report = await annotateZip(zip, issues, options, source);
   const blob = await zip.generateAsync({ type: "blob", mimeType: DOCX_MIME, compression: "DEFLATE" });
   return { blob, report };
 }
 
-/** JSZip 안의 docx를 직접 고친다. build-docx.ts에서도 쓴다. */
-export async function annotateZip(zip: JSZip, issues: Issue[], options: AnnotateOptions = {}): Promise<AnnotateReport> {
+/**
+ * JSZip 안의 docx를 직접 고친다. build-docx.ts에서도 쓴다.
+ * 문단 ID·글자는 shared/paragraphs.ts의 splitDocxParagraphs가 정한다. source는 zip과 같은 docx의 원본
+ * 바이트이고, 없으면 zip에서 다시 만든다.
+ */
+export async function annotateZip(
+  zip: JSZip,
+  issues: Issue[],
+  options: AnnotateOptions = {},
+  source?: ArrayBuffer,
+): Promise<AnnotateReport> {
   const author = options.author ?? "based-model";
   const date = formatDate(options.date ?? new Date());
 
@@ -61,8 +76,16 @@ export async function annotateZip(zip: JSZip, issues: Issue[], options: Annotate
   const doc = await readXml(zip, docPath);
   if (!doc) throw new Error("word/document.xml이 없습니다. docx 파일이 맞는지 확인하세요.");
 
-  const paragraphs = listDocxParagraphs(doc);
+  const paragraphs = await splitDocxParagraphs(source ?? (await zip.generateAsync({ type: "arraybuffer" })));
   if (paragraphs.length === 0) throw new Error("문서에 문단(w:p)이 없습니다.");
+  const elements = listParagraphElements(doc);
+  if (elements.length !== paragraphs.length) {
+    // shared/paragraphs.ts의 문단 세는 규칙이 바뀌었는데 여기를 안 바꾼 경우. 엉뚱한 문단에 메모를 달지 않도록 멈춘다.
+    throw new Error(
+      `문단 수가 맞지 않습니다 (공통 함수 ${paragraphs.length}개, 메모 출력 ${elements.length}개). ` +
+        "shared/paragraphs.ts의 문단 규칙과 lib/export/annotate-docx.ts의 listParagraphElements를 맞춰 주세요.",
+    );
+  }
 
   const located = locateIssues(paragraphs, issues);
   const placed = located.filter((l) => l.index !== null);
@@ -74,17 +97,58 @@ export async function annotateZip(zip: JSZip, issues: Issue[], options: Annotate
   for (const item of placed) {
     const id = String(nextId++);
     appendComment(comments.doc, id, author, date, issueCommentLines(item.issue));
-    anchorComment(doc, paragraphs[item.index as number].element, id);
+    // 글상자처럼 다른 문단 안에 든 문단이면 가장 바깥 문단에 단다
+    anchorComment(doc, outermostParagraph(elements[item.index as number]), id);
   }
   if (notFound.length > 0) {
     const id = String(nextId++);
     appendComment(comments.doc, id, author, date, notFoundCommentLines(notFound.map((n) => n.issue)));
-    anchorComment(doc, paragraphs[0].element, id);
+    anchorComment(doc, outermostParagraph(elements[0]), id);
   }
 
   writeXml(zip, docPath, doc);
   writeXml(zip, comments.path, comments.doc);
   return { located, notFound };
+}
+
+// ---------- 문단 요소 찾기 ----------
+
+/**
+ * splitDocxParagraphs와 같은 순서·같은 규칙으로 w:body 안의 w:p 요소를 모은다. ID는 만들지 않는다.
+ * 규칙(docs/specs/paragraphs.md): 문서 순서(전위), 바깥 문단이 안쪽 문단보다 먼저, mc:Fallback 안은 세지 않음.
+ */
+export function listParagraphElements(doc: Document): Element[] {
+  const root = doc.documentElement;
+  let body: Node | null = null;
+  if (root && isW(root, "document")) {
+    for (let c = root.firstChild; c; c = c.nextSibling) if (isW(c, "body")) body = c;
+  }
+  if (!body) throw new Error("document.xml에 w:document/w:body가 없습니다.");
+
+  const out: Element[] = [];
+  const walk = (node: Node) => {
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType !== 1) continue;
+      if (child.namespaceURI === MC_NS && child.localName === "Fallback") continue;
+      if (isW(child, "p")) out.push(child as Element);
+      walk(child);
+    }
+  };
+  walk(body);
+  return out;
+}
+
+/** 문단을 감싼 가장 바깥 w:p (글상자 안 문단 → 글상자를 품은 본문 문단). 감싼 문단이 없으면 자기 자신 */
+export function outermostParagraph(paragraph: Element): Element {
+  let result = paragraph;
+  for (let n = paragraph.parentNode; n; n = n.parentNode) {
+    if (isW(n, "p")) result = n as Element;
+  }
+  return result;
+}
+
+function isW(node: Node, localName: string): boolean {
+  return node.nodeType === 1 && node.localName === localName && W_NS_ALL.has(node.namespaceURI ?? "");
 }
 
 // ---------- 메모 붙이기 ----------
@@ -99,7 +163,7 @@ function anchorComment(doc: Document, paragraph: Element, id: string): void {
   let first = paragraph.firstChild;
   while (first && first.nodeType !== 1) first = first.nextSibling;
   const firstEl = first as Element | null;
-  if (firstEl && firstEl.namespaceURI === W_NS && firstEl.localName === "pPr") {
+  if (firstEl && isW(firstEl, "pPr")) {
     paragraph.insertBefore(start, firstEl.nextSibling);
   } else {
     paragraph.insertBefore(start, paragraph.firstChild);
@@ -191,6 +255,11 @@ async function ensureContentTypeOverride(zip: JSZip, partName: string): Promise<
 }
 
 // ---------- XML 도우미 ----------
+
+/** Uint8Array가 큰 버퍼의 일부일 수 있으므로 해당 구간만 복사한다 */
+function toArrayBuffer(input: ArrayBuffer | Uint8Array): ArrayBuffer {
+  return input instanceof Uint8Array ? input.slice().buffer : input;
+}
 
 function wEl(doc: Document, localName: string, attrs: Record<string, string> = {}): Element {
   const el = doc.createElementNS(W_NS, `w:${localName}`);

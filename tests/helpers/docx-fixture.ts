@@ -1,8 +1,9 @@
 // 테스트용 docx를 코드로 만든다. 실제 강의 자료는 쓰지 않는다.
 
 import JSZip from "jszip";
-import { DOMParser, type Element } from "@xmldom/xmldom";
-import { listDocxParagraphs, W_NS } from "../../lib/export/paragraphs";
+import { DOMParser, type Element, type Node } from "@xmldom/xmldom";
+import { splitDocxParagraphs } from "../../shared/paragraphs";
+import { listParagraphElements, W_NS } from "../../lib/export/annotate-docx";
 
 const W = `xmlns:w="${W_NS}"`;
 
@@ -38,7 +39,29 @@ export const FIXTURE_TEXTS = [
   "같은 문장입니다.",
 ];
 
-export async function makeFixtureDocx(opts: { withExistingComment?: boolean } = {}): Promise<Uint8Array> {
+const MC = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+const WPS = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
+
+/**
+ * 글상자 픽스처 (withTextBox). FIXTURE_TEXTS 뒤에 붙는다.
+ * p012 바깥 문단 (글상자를 품음)
+ * p013 글상자 안 문장.     (mc:Choice 안. 같은 내용의 mc:Fallback 문단은 세지 않음)
+ * p014 글상자 뒤 문단.
+ */
+export const TEXTBOX_TEXTS = ["바깥 문단 ", "글상자 안 문장.", "글상자 뒤 문단."];
+
+const textBoxParagraphs =
+  `<w:p>${run("바깥 문단 ")}<w:r><mc:AlternateContent xmlns:mc="${MC}">` +
+  `<mc:Choice Requires="wps"><w:drawing><wps:txbx xmlns:wps="${WPS}"><w:txbxContent>` +
+  para(run("글상자 안 문장.")) +
+  `</w:txbxContent></wps:txbx></w:drawing></mc:Choice>` +
+  `<mc:Fallback><w:pict><w:txbxContent>${para(run("글상자 안 문장."))}</w:txbxContent></w:pict></mc:Fallback>` +
+  `</mc:AlternateContent></w:r></w:p>` +
+  para(run("글상자 뒤 문단."));
+
+export async function makeFixtureDocx(
+  opts: { withExistingComment?: boolean; withTextBox?: boolean } = {},
+): Promise<Uint8Array> {
   const existing = opts.withExistingComment;
   const body =
     para((existing ? '<w:commentRangeStart w:id="5"/>' : "") + run("제목: 심장 생리") +
@@ -52,6 +75,7 @@ export async function makeFixtureDocx(opts: { withExistingComment?: boolean } = 
     "<w:p/>" +
     para(run("중간 문단.")) +
     para(run("같은 문장입니다.")) +
+    (opts.withTextBox ? textBoxParagraphs : "") +
     `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>`;
 
   const zip = new JSZip();
@@ -106,7 +130,7 @@ export async function makeFixtureDocx(opts: { withExistingComment?: boolean } = 
 export interface ReadDocx {
   /** 문단 글자 (순서대로) */
   texts: string[];
-  /** 문단 순서(0부터) → 그 문단에 달린 메모 id들 */
+  /** 문단 순서(0부터) → 그 문단에 직접 달린 메모 id들 (안쪽 글상자 문단 것은 빼고) */
   commentIdsByParagraph: string[][];
   /** 메모 id → 메모 글자 (줄은 \n으로 이음) */
   commentText: Map<string, string>;
@@ -126,12 +150,18 @@ export async function readDocx(data: Blob | Uint8Array | ArrayBuffer): Promise<R
   }
   const parser = new DOMParser();
   const doc = parser.parseFromString(files["word/document.xml"], "text/xml");
-  const paragraphs = listDocxParagraphs(doc);
+  // 문단 글자·순서는 공통 함수(shared)로, 메모 위치 확인용 요소는 lib/export로 읽는다
+  const paragraphs = await splitDocxParagraphs(buf instanceof Uint8Array ? buf.slice().buffer : buf);
+  const elements = listParagraphElements(doc);
+  if (elements.length !== paragraphs.length) throw new Error("문단 수 불일치");
 
-  const commentIdsByParagraph = paragraphs.map((p) => {
-    const refs = p.element.getElementsByTagNameNS(W_NS, "commentReference");
+  const commentIdsByParagraph = elements.map((el) => {
+    const refs = el.getElementsByTagNameNS(W_NS, "commentReference");
     const ids: string[] = [];
-    for (let i = 0; i < refs.length; i++) ids.push((refs.item(i) as Element).getAttributeNS(W_NS, "id") ?? "");
+    for (let i = 0; i < refs.length; i++) {
+      const ref = refs.item(i) as Element;
+      if (nearestParagraph(ref) === el) ids.push(ref.getAttributeNS(W_NS, "id") ?? "");
+    }
     return ids;
   });
 
@@ -154,4 +184,11 @@ export async function readDocx(data: Blob | Uint8Array | ArrayBuffer): Promise<R
 
   const dirEntries = Object.keys(zip.files).filter((n) => zip.files[n].dir);
   return { texts: paragraphs.map((p) => p.text), commentIdsByParagraph, commentText, allRuns, files, dirEntries };
+}
+
+function nearestParagraph(node: Node): Node | null {
+  for (let n = node.parentNode; n; n = n.parentNode) {
+    if (n.nodeType === 1 && n.namespaceURI === W_NS && n.localName === "p") return n;
+  }
+  return null;
 }

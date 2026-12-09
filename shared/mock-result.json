@@ -60,7 +60,7 @@
       "reason": "강의 중 참고로 언급된 내용",
       "sourcePage": 21,
       "sourceQuote": "[예시] 이 기전은 20세기 초에 처음 기술되었다.",
-      "suggestedText": "(참고) 해당 기전은 20세기 초에 처음 기술됨.",
+      "suggestedText": null,
       "targetParagraphId": "p026",
       "targetText": "혈압 조절은 단기·장기 기전으로 나뉜다."
     }

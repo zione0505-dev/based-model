@@ -2,12 +2,15 @@
 
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
-import { hasSupabaseEnv, getSupabaseEnv } from "./env";
+import { hasSupabaseEnv, getSupabaseEnv, isAuthBypassed } from "./env";
 import { isProtectedPath, loginRedirectPath } from "./paths";
 
 export async function updateSession(request: NextRequest): Promise<NextResponse> {
   const { pathname, search } = request.nextUrl;
   let response = NextResponse.next({ request });
+
+  // 개발 + mock 모드: Supabase 없이 화면을 볼 수 있게 로그인 검사를 건너뛴다 (production에서는 꺼짐)
+  if (isAuthBypassed()) return response;
 
   // 환경변수가 없으면 로그인 여부를 알 수 없다 → 보호 경로는 로그인 화면으로 (거기서 설정 오류를 보여준다)
   if (!hasSupabaseEnv()) {

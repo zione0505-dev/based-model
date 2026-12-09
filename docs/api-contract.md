@@ -30,6 +30,7 @@
 - **로그인 필수 API**: `/api/check`, save, rating, feedback은 로그인한 사용자만 부를 수 있다. 로그인하지 않으면 `401`을 돌려준다. `/api/check`까지 막는 이유는 Claude API 비용이 나가는 곳이기 때문이다.
 - **하루 검사 횟수 제한**: `/api/check`에 사용자별 하루 검사 횟수 제한을 둔다. 횟수는 [미정]이다. 한 번 검사할 때 목차 수만큼 호출하므로 호출 수가 아니라 `checkId` 개수로 센다. 한도를 넘으면 `429`를 돌려준다.
 - **코드 위치**: 로그인 로직은 `lib/auth/`(C), 로그인 화면은 `app/login/`(기능 C, 디자인 B)에 둔다.
+- **개발용 로그인 건너뛰기**: `NODE_ENV !== "production"`이고 `NEXT_PUBLIC_USE_MOCK === "1"`일 때만 proxy가 `/check`·`/results` 로그인 검사를 건너뛴다. 배포(`next build`/`next start`)에서는 mock 값이 들어가 있어도 항상 로그인을 검사한다.
 
 오류 응답은 공통으로 `{ "error": string }`이며 상태 코드는 4xx/5xx를 쓴다.
 
@@ -118,6 +119,39 @@
 MVP에서는 Word 출력을 브라우저(`lib/export`)에서 하므로 이 API를 쓰지 않는다. 시험 후 Storage 방식으로 바꿀 때 서버 출력용으로 쓴다 (형식 [미정]).
 
 브라우저 출력 원칙: 기존 정리본 문장은 수정하지 않고, `targetParagraphId` 문단에 메모(comment)만 단다. 위의 `targetText` 확인 규칙을 따른다.
+
+- 문단 ID와 글자는 `shared/paragraphs.ts`의 `splitDocxParagraphs`로 정한다. `lib/export`는 ID를 따로 만들지 않는다.
+- **글상자 문단**: 글상자(`w:txbxContent`) 안 문단도 번호를 받는다. 그 문단이 대상이면 메모는 글상자를 품은 **바깥 본문 문단**에 단다.
+
+### 브라우저에서 부르기 (`"use client"` + 동적 import)
+
+`lib/export`는 Node 전용 API(`fs`, `Buffer` 등) 없이 `jszip`·`fflate`·`@xmldom/xmldom`만 쓰므로 브라우저에서 돈다. jszip이 커서 첫 화면 번들에 넣지 않도록, 버튼을 누를 때 동적 import로 불러온다. 서버 컴포넌트·Route Handler에서 부르지 않는다.
+
+```tsx
+"use client";
+
+import type { Issue } from "@/shared/types";
+
+export function DownloadWordButton({ file, issues }: { file: File; issues: Issue[] }) {
+  async function onClick() {
+    // 누를 때만 lib/export(jszip 포함)를 불러온다
+    const { annotateDocxWithReport } = await import("@/lib/export");
+    const { blob, report } = await annotateDocxWithReport(await file.arrayBuffer(), issues);
+    if (report.notFound.length > 0) {
+      alert(`위치를 못 찾은 항목 ${report.notFound.length}개는 첫 문단 메모에 모았어요.`);
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = file.name.replace(/\.docx$/i, "") + "_메모.docx";
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+  return <button onClick={onClick}>Word로 받기</button>;
+}
+```
+
+PDF/TXT 정리본은 `annotateDocxWithReport` 대신 `buildAnnotatedDocxWithReport(paragraphs, issues)`를 쓴다. `paragraphs`는 `splitTextParagraphs`로 만든 정리본 **전체** 문단이어야 한다 (`p001`부터 순서대로).
 
 ## POST /api/feedback — 담당 C
 
