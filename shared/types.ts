@@ -24,6 +24,8 @@ export interface CheckRequest {
   /** 브라우저가 검사 시작 시 한 번 만든다. 모든 목차 호출에 같은 값 */
   checkId: string;
   section: { id: string; title: string };
+  /** 정리본 전체 목차 목록(문서 순서). 같은 검사의 모든 호출에서 같아야 한다(프롬프트 캐싱) */
+  outline: { id: string; title: string }[];
   /** paragraphs에는 이 목차에 속한 문단만 넣는다 */
   note: { fileName: string; format: NoteFormat; paragraphs: NoteParagraph[] };
   lecture: { fileName: string; pages: LecturePage[] };
