@@ -64,6 +64,9 @@ JSON 객체 하나만 출력합니다. 앞뒤에 설명이나 마크다운 코�
 
 빠진 것이 없으면 {"issues":[]}를 출력합니다.`;
 
+/** 구조화 출력 스키마 (claude-client.md R-CL-20). TODO(Red): 구현 전 스텁 */
+export const OUTPUT_SCHEMA: Record<string, unknown> = {};
+
 /** R-C1-13, R-C1-14: 강의록(쪽 오름차순) + outline(있을 때만, 입력 순서) */
 function buildCachedContext(input: CheckSectionInput): string {
   const pages = [...input.lecture.pages].sort((a, b) => a.page - b.page);
