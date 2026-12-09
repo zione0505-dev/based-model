@@ -49,7 +49,7 @@ type FakeOpts = { openError?: unknown; pageError?: number; destroyError?: boolea
 /** 가짜 로더: 쪽마다 조각 배열. 호출 기록을 남긴다. */
 function fakeLoader(pages: TextPiece[][], o: FakeOpts = {}) {
   const calls = { open: 0, destroy: 0, pages: [] as number[] };
-  const loader = async (_bytes: Uint8Array): Promise<PdfDocumentLike> => {
+  const loader = async (): Promise<PdfDocumentLike> => {
     calls.open++;
     if (o.openError !== undefined) throw o.openError;
     return {
@@ -700,10 +700,10 @@ describe("4.9 Safari 폴리필", () => {
   });
 
   it("R-E-81: import해도 Node의 ReadableStream은 바뀌지 않는다", async () => {
-    const before = ReadableStream.prototype[Symbol.asyncIterator as keyof ReadableStream];
+    const before = (ReadableStream.prototype as unknown as Record<symbol, unknown>)[Symbol.asyncIterator];
     const m = await polyfill();
     expect(typeof m.installStreamAsyncIterator).toBe("function");
-    expect(ReadableStream.prototype[Symbol.asyncIterator as keyof ReadableStream]).toBe(before);
+    expect((ReadableStream.prototype as unknown as Record<symbol, unknown>)[Symbol.asyncIterator]).toBe(before);
   });
 
   it("R-E-82: 이미 있으면 false, 바꾸지 않는다", async () => {
@@ -884,7 +884,7 @@ describe("4.10 pdfjs 로더", () => {
     // 잘린 PDF는 pdf.js가 "Indexing all PDF objects" 같은 경고를 내는 경우
     const full = makePdf([[{ y: 800, text: "Cardiac output equals heart rate times SV" }]]);
     await extractLecturePages(fileOf("a.pdf", full.slice(0, full.length - 30))).catch(() => undefined);
-    await extractLecturePages(fileOf("b.pdf", makePdf([[{ y: 800, text: "심박출량은 심박수와 1회 박출량의 곱이다 그리고 더", korean: true }]])));
+    await extractLecturePages(fileOf("b.pdf", makePdf([[{ y: 800, text: "심박출량은 심박수와 1회 박출량의 곱이다 그리고 평균 동맥압은 심박출량과 총말초저항의 곱", korean: true }]])));
     expect(out.filter((l) => /Warning|warn/i.test(l))).toEqual([]);
   });
 });
