@@ -247,3 +247,6 @@ uploads/
 outputs/
 temp/
 *.log
+
+# pdfjs-dist cmaps (scripts/copy-pdfjs-assets.mjs가 predev/prebuild 때 복사)
+public/cmaps/
