@@ -345,6 +345,12 @@ describe("5.4 응답 해석", () => {
     expect((err as ClaudeTruncatedError).code).toBe("CLAUDE_TRUNCATED");
   });
 
+  it("R-CL-31 stop_reason model_context_window_exceeded → ClaudeTruncatedError", () => {
+    const err = errorOf(() => parseMessage(message({ stop_reason: "model_context_window_exceeded" })));
+    expect(err).toBeInstanceOf(ClaudeTruncatedError);
+    expect((err as ClaudeTruncatedError).code).toBe("CLAUDE_TRUNCATED");
+  });
+
   it("R-CL-32 text 블록만 순서대로 구분자 없이 잇고, thinking 등은 무시한다", () => {
     const out = parseMessage(
       message({

@@ -22,7 +22,7 @@ if (!auth.ok) return auth.response;
 | 오류 | 상태 코드 | 비고 |
 |---|---|---|
 | 로그인 안 함 | 401 | `auth.response`를 그대로 반환 |
-| `ClaudeOutputParseError` (`CLAUDE_OUTPUT_INVALID`, 파싱 2회 실패) | 502 | 확정 |
+| `ClaudeOutputParseError` (`CLAUDE_OUTPUT_INVALID`, 파싱 실패) | 502 | 확정 |
 
 - **Vercel `maxDuration`**: 목차 하나는 최대 240초(`SECTION_DEADLINE_MS`) + 여유다. `maxDuration` 300초를 제안한다(Vercel 요금제 상한은 C가 확인). (`docs/specs/check-claude.md` R-C1-27)
 

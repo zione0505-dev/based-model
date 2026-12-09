@@ -165,7 +165,7 @@ export { createAnthropicClaudeClient } from "./anthropicClient";
 | ID | 유형 | 요구사항 |
 |---|---|---|
 | R-CL-30 | If-Then | `stop_reason`이 `"refusal"`이면(fallback 모델까지 모두 거절) 시스템은 `ClaudeRefusalError`를 throw해야 한다. `category`는 `stop_details?.category ?? null`이다. |
-| R-CL-31 | If-Then | `stop_reason`이 `"max_tokens"`이면 시스템은 `ClaudeTruncatedError`를 throw해야 한다. 잘린 응답은 같은 요청으로 다시 보내도 또 잘릴 가능성이 높으므로 파싱 재시도로 넘기지 않는다(R-C1-25에 따라 `checkSection`도 재시도하지 않는다). |
+| R-CL-31 | If-Then | `stop_reason`이 `"max_tokens"` 또는 `"model_context_window_exceeded"`이면 시스템은 `ClaudeTruncatedError`를 throw해야 한다. 잘린 응답은 같은 요청으로 다시 보내도 또 잘릴 가능성이 높으므로 파싱 재시도로 넘기지 않는다(R-C1-25에 따라 `checkSection`도 재시도하지 않는다). |
 | R-CL-32 | Ubiquitous | 그 밖의 경우 `text`는 `content` 중 `type: "text"` 블록의 `text`를 순서대로 구분자 없이 이은 문자열이다. `thinking`, `fallback` 등 다른 블록은 무시한다. text 블록이 없으면 `""`이다(`checkSection`이 파싱 실패로 처리한다). |
 | R-CL-33 | Ubiquitous | `usage`는 응답 `usage`의 `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`를 각각 `inputTokens`, `outputTokens`, `cacheCreationInputTokens`, `cacheReadInputTokens`로 옮긴다. 값이 없거나 `null`이면 0이다. |
 | R-CL-34 | Ubiquitous | `model`은 응답의 `model` 값이다. fallback이 일어나면 실제로 응답한 모델이 들어간다. |
@@ -215,7 +215,7 @@ export { createAnthropicClaudeClient } from "./anthropicClient";
 | R-CL-20 | `OUTPUT_SCHEMA`의 필드 7개가 모두 required, `additionalProperties: false`, category enum 3개, `sourcePage`는 integer |
 | R-CL-21 | `PROMPT_VERSION`이 이전 값 `check-claude/2026-12-10.2`가 아님 |
 | R-CL-30 | `stop_reason: "refusal"`, `stop_details.category: "bio"` → `ClaudeRefusalError`, `category: "bio"`. `stop_details` 없음 → `category: null` |
-| R-CL-31 | `stop_reason: "max_tokens"` → `ClaudeTruncatedError` |
+| R-CL-31 | `stop_reason: "max_tokens"` / `"model_context_window_exceeded"` → `ClaudeTruncatedError` |
 | R-CL-32 | thinking + text + text 블록 → 두 text를 이은 값. text 없음 → `""` |
 | R-CL-33 | usage 4개 매핑. cache 필드 `null`·없음 → 0 |
 | R-CL-34 | 응답 `model`이 요청 모델과 다름(fallback) → 응답 값 그대로 |
@@ -242,3 +242,4 @@ R-CL-07(SDK 재시도 동작)은 SDK의 책임이라 단위 테스트하지 않�
 |---|---|---|
 | 2026-12-10 | 초안. 기본 모델 `claude-sonnet-5-5`, 구조화 출력 켬(6절 조건으로 끔), fallback `"default"` 켬. | A 강지원 |
 | 2026-12-10 | 시간 값 변경: 시도 1번 타임아웃 90초 → 60초, SDK `maxRetries` 2 → 1. 값을 `lib/checker/limits.ts`로 옮김. `complete`가 `{ timeoutMs, signal }`을 받아 SDK 요청별 옵션으로 넘김(R-CL-19). 목차 예산 240초는 `checkSection`이 관리(check-claude.md R-C1-27~29). | A 강지원 |
+| 2026-12-10 | R-CL-31에 `stop_reason: "model_context_window_exceeded"`(SDK 1.18.0 타입에 있는 값)를 추가해 `ClaudeTruncatedError`로 묶음. 컨텍스트 창을 넘겨 응답이 잘린 경우도 같은 요청 재시도로 나아지지 않기 때문. 테스트 1개 추가. | A 강지원 |
