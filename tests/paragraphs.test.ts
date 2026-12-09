@@ -461,7 +461,7 @@ describe("R-P-18 mc:AlternateContent는 Choice만 (시나리오 5)", () => {
   });
 });
 
-describe("R-P-19 글상자 안 문단 포함 [미정: C와 합의 필요]", () => {
+describe("R-P-19 글상자 안 문단 포함 (확정: C와 합의)", () => {
   it("w:txbxContent 안 문단도 번호를 받는다", async () => {
     const body =
       p("앞") + `<w:p>${textboxRun(p("글상자 첫 줄"), p(""), p("글상자 셋째 줄"))}</w:p>` + p("뒤");

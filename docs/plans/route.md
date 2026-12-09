@@ -23,3 +23,28 @@ if (!auth.ok) return auth.response;
 |---|---|---|
 | 로그인 안 함 | 401 | `auth.response`를 그대로 반환 |
 | `ClaudeOutputParseError` (`CLAUDE_OUTPUT_INVALID`, 파싱 2회 실패) | 502 | 확정 |
+
+## 3. checkId 발급과 확인 (팀 합의, 2026-12-10)
+
+### 발급: `POST /api/check/start` (C 담당)
+- 요청 `{ sectionCount }`를 받아 서버가 `checkId`를 발급한다.
+- 하루 5회까지 허용한다. 하루는 한국 시간 자정 기준이다.
+- 목차가 30개를 넘으면 거절한다.
+- 팀원은 `UNLIMITED_EMAILS` 환경변수로 횟수 제한에서 제외한다.
+
+### 확인: `/api/check` (A)
+- `requireUser` 바로 다음에, C가 만들어 줄 확인 함수로 다음을 검사한다.
+  - 이 `checkId`가 로그인한 사용자의 것인지
+  - 목차 수가 등록된 `sectionCount` 이내인지
+- 함수가 오기 전까지는 그 자리에 TODO로 둔다.
+
+```ts
+const auth = await requireUser();
+if (!auth.ok) return auth.response;
+// TODO(C): checkId 확인 함수 — 내 checkId인지 + 목차 수 이내인지
+```
+
+### C에게 요청한 추가 확인
+- 등록된 `sectionCount`와 `outline` 길이가 같은지
+- `section.id`가 `outline` 안에 있는지
+- 같은 `checkId`로 다시 시도하면 횟수를 차감하지 않는지 (확인 중)

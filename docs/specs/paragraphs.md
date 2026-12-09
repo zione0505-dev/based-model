@@ -47,7 +47,7 @@ export function splitTextParagraphs(text: string): Paragraph[]; // txt 내용 �
 | R-P-16 | Ubiquitous | 시스템은 `w:delText`(변경 추적으로 삭제된 글자)를 `text`에서 빼야 하고, `w:ins` 안의 `w:t`는 `text`에 넣어야 한다. 그 밖의 요소(`w:instrText`, `w:delInstrText`, `w:sym` 등)는 텍스트로 쓰지 않는다. |
 | R-P-17 | Ubiquitous | 시스템은 `text`가 빈 문자열이거나 공백뿐이면 `isEmpty`를 `true`, 아니면 `false`로 정해야 한다. |
 | R-P-18 | Where | `mc:AlternateContent`가 있으면 시스템은 `mc:Choice` 하위만 처리해야 한다. `mc:Fallback` 하위의 `w:p`는 번호를 매기지 않고, 그 안의 텍스트도 어느 문단의 `text`에도 넣지 않는다. |
-| R-P-19 | Where | 글상자(`w:txbxContent`) 안에 `w:p`가 있으면 시스템은 그 문단에도 R-P-11에 따라 번호를 매겨야 한다. **[미정] C와 합의 필요**: C가 글상자 안 문단에 메모를 달 수 있는지, 번호에서 빼야 하는지 결정해야 한다. |
+| R-P-19 | Where | 글상자(`w:txbxContent`) 안에 `w:p`가 있으면 시스템은 그 문단에도 R-P-11에 따라 번호를 매겨야 한다. **확정 (2026-12-10, C와 합의)**: 글상자 안 문단도 번호를 매긴다. |
 | R-P-23 | Where | 이동 추적이 있으면 시스템은 `w:moveFrom` 안의 글자를 `text`에서 빼고 `w:moveTo` 안의 글자는 넣어야 한다. 변경 내용을 모두 적용한 상태의 텍스트와 같아진다. `w:p` 번호 매기기는 R-P-11·R-P-12를 그대로 따른다. 이동으로 글자가 모두 빠진 문단도 번호를 받고 `isEmpty`가 `true`가 된다. (R-P-20~22는 오류 요구사항이라 번호를 건너뛰어 R-P-23을 부여함) |
 
 ### 4.3 docx 오류
@@ -70,7 +70,7 @@ export function splitTextParagraphs(text: string): Paragraph[]; // txt 내용 �
 
 ## 5. 범위 밖 / 미결 항목
 
-- **[미정] 글상자 문단(R-P-19)**: C와 합의해야 한다. 정책이 바뀌면 그 뒤에 오는 문단의 ID가 모두 바뀌므로, 배포 전에 확정해야 한다.
+- **글상자 문단(R-P-19) (확정, 2026-12-10)**: C와 합의해 "번호를 매긴다"로 정했다. 이 정책이 바뀌면 그 뒤에 오는 문단의 ID가 모두 바뀌므로, 바꾸려면 다시 합의해야 한다.
 - 메인 문서 파트 이름이 `word/document.xml`이 아닌 docx(`_rels/.rels`로 다른 경로를 가리키는 경우)는 지원하지 않는다. 이 경우 R-P-21 오류가 난다.
 - `.doc`(구 바이너리 형식)는 지원하지 않는다. zip이 아니므로 R-P-20 오류가 난다.
 - `ArrayBuffer`만 받는다. Node에서 `Buffer`를 넘길 때는 호출하는 쪽에서 `ArrayBuffer`로 바꿔야 한다.
@@ -79,3 +79,9 @@ export function splitTextParagraphs(text: string): Paragraph[]; // txt 내용 �
 ## 6. ID 형식과 계약 문서
 
 현재 `shared/mock-result.json`은 `p-014` 형식을 쓴다. 이 명세는 `p014` 형식(R-P-02)을 따르며, 계약·mock 수정안은 구현이 끝난 뒤 따로 제안한다. 이 명세 작업에서는 두 파일을 수정하지 않는다.
+
+## 7. 변경 이력
+
+| 날짜 | 변경 | 승인 |
+|---|---|---|
+| 2026-12-10 | R-P-19(글상자 문단)를 [미정]에서 확정으로 바꿈. C와 합의해 글상자 안 문단도 R-P-11에 따라 번호를 매긴다. 요구사항 문장 자체는 그대로이고 [미정] 표시만 없앰. | A 강지원 |
