@@ -281,6 +281,13 @@ export function checkSection(
 - **계약의 outline 필수화**: 별도 PR(A)로 올린다. 병합 전까지 엔진은 `outline`을 선택으로 받는다(R-C1-05). 병합되면 `CheckSectionInput`을 `CheckRequest`로 바꿀지 다시 검토한다.
 - **실제 `ClaudeClient` 구현**: 모델, `max_tokens`, `cache_control` 위치(②의 끝), 구조화 출력 사용 여부를 정해야 한다. TypeScript 프로젝트이므로 공식 SDK(`@anthropic-ai/sdk`)를 권장한다. C의 PR #2가 병합된 뒤 의존성 추가를 합의한다.
 - **캐시 최소 길이**: 최신 모델은 512토큰, Opus 4.8·Sonnet 4.6은 1024토큰이다. 이보다 짧은 강의록은 오류 없이 캐시만 되지 않는다.
-- **200자 계산 방식**: 이 명세는 코드 포인트로 센다. `/api/save`(C)의 자르기 방식과 맞는지 C와 확인한다.
-- **route의 HTTP 매핑**: `CheckInputError`는 400, `ClaudeOutputParseError`는 502, 클라이언트 오류는 502 또는 503을 제안한다. route 작업에서 확정한다.
+- **200자 계산 방식 (확정, 2026-12-10)**: 코드 포인트로 센다(4절 "글자 수", R-C1-38). `/api/save`(C)도 `[...str].slice(0, 200).join("")`으로 같은 방식으로 자른다.
+- **route의 HTTP 매핑**: `ClaudeOutputParseError`는 502로 확정한다(2026-12-10, `docs/plans/route.md`). `CheckInputError`는 400, 클라이언트 오류는 502 또는 503을 제안하며 route 작업에서 확정한다.
 - **`</lecture>` 같은 태그가 강의록 본문에 들어 있는 경우**: 이스케이프하지 않는다. 지시문 7번으로만 막는다.
+
+## 9. 변경 이력
+
+| 날짜 | 변경 | 승인 |
+|---|---|---|
+| 2026-12-10 | 8절 "200자 계산 방식"을 미결에서 확정으로 바꿈. 코드 포인트로 세고, C의 `/api/save`도 `[...str].slice(0, 200).join("")`으로 같은 방식을 쓰기로 팀과 합의함. 요구사항(R-C1-38)과 테스트는 바뀌지 않음. | A 강지원 |
+| 2026-12-10 | 8절 "route의 HTTP 매핑"에서 `ClaudeOutputParseError` → 502를 제안에서 확정으로 바꿈. `CheckInputError`(400)와 클라이언트 오류(502/503)는 아직 제안. | A 강지원 |
