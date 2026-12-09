@@ -19,10 +19,12 @@
 - 추가 문장을 확신할 수 없으면 `suggestedText`를 `null`로 둔다.
 
 ## 미정
-- `/api/save`에 이슈 인용(`sourceQuote`, `targetText`)을 저장할지 → [미정]
+- 저장 결과를 "본인만" 보게 하는 방법 (로그인 없이) → [미정]
+- `/api/save`의 `targetText` 저장 방식 → [미정]
 
 ## 결정됨 (상세는 docs/api-contract.md)
 - 강의록 전송 범위: 호출마다 전체 텍스트(쪽 번호 포함), 프롬프트 캐싱, `sourcePage` + `concept`로 중복 제거
 - PDF/TXT 정리본: 빈 줄 기준 문단, 같은 함수, Word 출력은 새 docx에 메모
 - 일부 목차 실패: 성공한 결과 먼저 표시, 자동 재시도 1번, 실패 목차에만 "다시 검사"
 - `shared/` 텍스트 추출·문단 ID 함수: A 강지원 (C 이유경은 Word 출력에서 재사용)
+- `/api/save`: `sourceQuote`는 200자 이내로 잘라 저장, 강의록·정리본 원문 전체는 저장하지 않음, 결과는 본인만 열람

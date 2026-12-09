@@ -69,11 +69,18 @@
 
 ## POST /api/save — 담당 C
 
-검사 결과와 사용자가 선택한 이슈를 저장한다. 원본 파일과 추출한 전문은 저장하지 않는다. 이슈 안의 인용(`sourceQuote`, `targetText`)을 저장할지는 [미정]이다.
+브라우저에서 합친 검사 결과와 사용자가 선택한 이슈를 저장한다. 요청 타입은 `SaveRequest`이다.
+
+저장 규칙
+- `sourceQuote`는 **200자 이내로 잘라서** 저장한다. 자르는 일은 서버가 저장 직전에 한다(클라이언트 값을 믿지 않는다).
+- 강의록과 정리본 **원문 전체는 저장하지 않는다**. 원본 파일도 저장하지 않는다.
+- 저장한 결과는 **본인만 볼 수 있다**.
+  - 구현 방법: [미정]. 로그인이 MVP 제외 범위이므로 다른 방법이 필요하다. 후보는 Supabase 익명 로그인 + RLS, 또는 검사마다 발급하는 비밀 토큰이다.
+- `targetText`(정리본 문단 한 개)의 저장 방식: [미정]. 이번 결정에서 언급되지 않았다.
 
 요청
 ```json
-{ "checkId": string, "acceptedIssueIds": string[] }
+{ "checkId": string, "issues": Issue[], "acceptedIssueIds": string[] }
 ```
 응답
 ```json

@@ -64,6 +64,13 @@ export interface CheckResult {
   issues: Issue[];
 }
 
+/** POST /api/save 요청. 서버는 sourceQuote를 200자 이내로 잘라 저장한다 */
+export interface SaveRequest {
+  checkId: string;
+  issues: Issue[];
+  acceptedIssueIds: string[];
+}
+
 /** POST /api/check 응답 (목차 하나의 결과) */
 export interface SectionCheckResult extends CheckResult {
   sectionId: string;
