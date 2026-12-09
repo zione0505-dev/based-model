@@ -1,11 +1,11 @@
 {
-  "_note": "[예시] 화면·출력 개발용 가짜 데이터. 실제 강의록 인용이 아니다.",
-  "checkId": "mock-0001",
+  "_note": "[예시] 화면·출력 개발용 가짜 데이터. 실제 강의록 인용이 아니다. 목차 s01·s02 결과를 브라우저에서 합친 형태.",
+  "checkId": "c-mock-0001",
   "status": "done",
   "summary": { "essential": 2, "supplement": 2, "optional": 1 },
   "issues": [
     {
-      "id": "issue-1",
+      "id": "s01-1",
       "section": "심장 생리",
       "concept": "Frank-Starling 법칙",
       "category": "essential",
@@ -13,11 +13,11 @@
       "sourcePage": 12,
       "sourceQuote": "[예시] 이완기말 용적이 증가하면 1회 박출량이 증가한다.",
       "suggestedText": "Frank-Starling 법칙: 이완기말 용적(전부하)이 증가하면 1회 박출량이 증가한다.",
-      "targetParagraphId": "p-014",
+      "targetParagraphId": "p014",
       "targetText": "심박출량은 심박수와 1회 박출량의 곱이다."
     },
     {
-      "id": "issue-2",
+      "id": "s01-2",
       "section": "심장 생리",
       "concept": "후부하의 정의",
       "category": "essential",
@@ -25,11 +25,11 @@
       "sourcePage": 13,
       "sourceQuote": "[예시] 후부하는 심실이 혈액을 내보낼 때 이겨야 하는 저항이다.",
       "suggestedText": "후부하: 심실이 박출 시 극복해야 하는 저항(대동맥압 등).",
-      "targetParagraphId": "p-015",
+      "targetParagraphId": "p015",
       "targetText": "전부하는 이완기말 심실 용적을 의미한다."
     },
     {
-      "id": "issue-3",
+      "id": "s02-1",
       "section": "혈압 조절",
       "concept": "압수용체 반사 경로",
       "category": "supplement",
@@ -37,11 +37,11 @@
       "sourcePage": 18,
       "sourceQuote": "[예시] 경동맥동의 신호는 설인신경을 통해 연수로 전달된다.",
       "suggestedText": "경동맥동 → 설인신경(CN IX) → 연수 고립로핵.",
-      "targetParagraphId": "p-022",
+      "targetParagraphId": "p022",
       "targetText": "압수용체는 혈압 변화를 감지해 심박수를 조절한다."
     },
     {
-      "id": "issue-4",
+      "id": "s02-2",
       "section": "혈압 조절",
       "concept": "RAAS 활성 조건",
       "category": "supplement",
@@ -49,11 +49,11 @@
       "sourcePage": 20,
       "sourceQuote": "[예시] 신장 관류압 감소 시 레닌 분비가 증가한다.",
       "suggestedText": null,
-      "targetParagraphId": "p-025",
+      "targetParagraphId": "p025",
       "targetText": "RAAS는 혈압을 올리는 호르몬 체계이다."
     },
     {
-      "id": "issue-5",
+      "id": "s02-3",
       "section": "혈압 조절",
       "concept": "역사적 배경",
       "category": "optional",
@@ -61,7 +61,7 @@
       "sourcePage": 21,
       "sourceQuote": "[예시] 이 기전은 20세기 초에 처음 기술되었다.",
       "suggestedText": "(참고) 해당 기전은 20세기 초에 처음 기술됨.",
-      "targetParagraphId": "p-026",
+      "targetParagraphId": "p026",
       "targetText": "혈압 조절은 단기·장기 기전으로 나뉜다."
     }
   ]
