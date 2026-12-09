@@ -1,24 +1,444 @@
-// [임시 페이지] 로그인 흐름 확인용. B 김민서가 실제 검사 화면으로 교체한다. (만든 사람: C 이유경)
-// 로그인하지 않으면 proxy.ts가 /login으로 보내므로 여기서는 로그인 상태만 보여준다.
+"use client";
 
-import { Suspense } from "react";
-import { LogoutButton } from "@/lib/auth/logout-button";
-import { getCurrentUser } from "@/lib/auth/server";
+import { useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import FileDropZone from "@/components/FileDropZone";
+import { QuotaNotice, RemainingChecks, useCheckQuota } from "@/components/QuotaNotice";
+import CheckProgress, {
+  AUTH_EXPIRED_MSG,
+  type SectionState,
+} from "@/components/CheckProgress";
+import {
+  checkSection,
+  clearLecture as clearSavedLecture,
+  errorKindOf,
+  extractPages,
+  goToLogin,
+  isLoggedIn,
+  isRetryable,
+  loadLecture,
+  loginHref,
+  saveCheckResult,
+  saveLecture,
+  startCheck,
+  CheckError,
+  type SavedLecture,
+  type SectionInfo,
+} from "@/lib/client/api";
+import type { CheckResult, Issue } from "@/shared/types";
 
-export default function CheckPage() {
-  return (
-    <main className="mx-auto w-full max-w-xl p-6 space-y-4">
-      <h1 className="text-xl font-semibold">검사 (임시 페이지)</h1>
-      {/* cacheComponents: 쿠키를 읽는 부분은 Suspense 안에서 요청 시점에 그린다 */}
-      <Suspense fallback={<p>로그인 정보를 불러오는 중…</p>}>
-        <CurrentUser />
-      </Suspense>
-      <LogoutButton />
-    </main>
-  );
+const SUMMARY_EXTS = [".docx", ".pdf", ".txt"];
+const LECTURE_EXTS = [".pdf"];
+// 원본 파일은 서버로 보내지 않고 브라우저에서 글자만 뽑으므로 넉넉하게 둔다.
+const SUMMARY_MAX_MB = 20;
+const SUMMARY_MAX_BYTES = SUMMARY_MAX_MB * 1024 * 1024;
+/** 첫 단원 다음부터 동시에 검사할 단원 수 */
+const CONCURRENCY = 2;
+/** 시간 초과·네트워크·서버 오류일 때 자동으로 다시 시도하는 횟수 (계약: 1번까지만) */
+const AUTO_RETRIES = 1;
+/** 401 안내를 읽을 시간을 두고 로그인 화면으로 옮겨 간다. */
+const LOGIN_REDIRECT_DELAY_MS = 2500;
+
+// 사용자 탓이 아니라 서비스가 아직 받을 수 있는 범위를 알려 주는 투로 쓴다.
+const MSG = {
+  summaryFormat:
+    "정리본은 지금 Word·PDF·TXT 파일만 읽을 수 있어요. 이 형식으로 저장한 파일을 올려 주시겠어요?",
+  lectureFormat:
+    "강의록은 지금 PDF 파일만 읽을 수 있어요. PDF로 저장한 파일을 올려 주시겠어요?",
+  tooBig: `정리본은 지금 ${SUMMARY_MAX_MB}MB까지 검사할 수 있어요. 그림을 빼거나 나눠서 저장한 파일로 올려 주시겠어요?`,
+  scanned:
+    "이 강의록에서는 글자를 찾지 못했어요. 스캔한 PDF는 아직 읽지 못해서, 글자를 선택할 수 있는 PDF로 올려 주시면 바로 검사할게요.",
+  other: "이 파일은 읽어 오지 못했어요. 다른 파일로 한 번 더 올려 주시겠어요?",
+};
+
+// 강의록은 읽은 글자만 들고 있는다. (File이 아니어야 새로고침 뒤에도 복원할 수 있다)
+type LectureState =
+  | { kind: "idle" }
+  | { kind: "reading"; fileName: string; done: number; total: number | null }
+  | { kind: "ready"; lecture: SavedLecture }
+  | { kind: "error"; fileName: string; message: string };
+
+type StartState =
+  | { kind: "idle" }
+  | { kind: "starting" }
+  | { kind: "error"; message: string };
+
+interface Run {
+  checkId: string;
+  sections: SectionInfo[];
 }
 
-async function CurrentUser() {
-  const user = await getCurrentUser();
-  return <p>{user ? `${user.email}(으)로 로그인됨` : "로그인 정보를 불러오지 못했습니다."}</p>;
+function hasExt(file: File, exts: string[]): boolean {
+  const name = file.name.toLowerCase();
+  return exts.some((ext) => name.endsWith(ext));
+}
+
+/**
+ * 단원 순서대로 이슈를 합쳐 결과 하나로 만든다.
+ * sourcePage + concept가 같은 이슈는 중복으로 보고 처음 것만 남긴 뒤 summary를 다시 센다.
+ */
+function mergeResult(run: Run, issuesBySection: Map<string, Issue[]>): CheckResult {
+  const seen = new Set<string>();
+  const issues = run.sections
+    .flatMap((s) => issuesBySection.get(s.sectionId) ?? [])
+    .filter((issue) => {
+      const key = `${issue.sourcePage}\u0000${issue.concept.trim()}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  const summary = { essential: 0, supplement: 0, optional: 0 };
+  for (const issue of issues) summary[issue.category]++;
+  return { checkId: run.checkId, status: "done", summary, issues };
+}
+
+export default function CheckPage() {
+  const router = useRouter();
+  const [summaryFile, setSummaryFile] = useState<File | null>(null);
+  const [summaryName, setSummaryName] = useState<string | null>(null);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [lecture, setLecture] = useState<LectureState>({ kind: "idle" });
+  const [start, setStart] = useState<StartState>({ kind: "idle" });
+  // 강의록을 읽는 도중 다른 파일을 고르면 앞 결과를 버리기 위한 번호
+  const readSeq = useRef(0);
+
+  // 진행 화면
+  const [run, setRun] = useState<Run | null>(null);
+  const [states, setStates] = useState<Record<string, SectionState>>({});
+  const issuesRef = useRef(new Map<string, Issue[]>());
+  // 업로드 화면으로 돌아가면 번호를 올려, 늦게 도착한 응답을 버린다.
+  const runSeq = useRef(0);
+  const finishedRef = useRef(false);
+  // 로그인이 끝나(401) 검사를 멈췄는지
+  const [authExpired, setAuthExpired] = useState(false);
+  const loginTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 오늘 남은 검사 횟수 · 제한 안내 (지금은 mock에서만 보인다)
+  const { quota, notice: quotaNotice } = useCheckQuota();
+
+  useEffect(() => {
+    return () => {
+      if (loginTimer.current) clearTimeout(loginTimer.current);
+    };
+  }, []);
+
+  /** 안내를 먼저 보여 준 뒤, 지금 주소를 기억하고 로그인 화면으로 보낸다. */
+  function scheduleLogin() {
+    if (loginTimer.current) return;
+    loginTimer.current = setTimeout(() => goToLogin(), LOGIN_REDIRECT_DELAY_MS);
+  }
+
+  /** 검사 중 401: 남은 단원 검사를 멈추고 안내한 뒤 로그인 화면으로 간다. */
+  function handleAuthExpired() {
+    // 번호를 올려 함께 돌던 요청의 응답(또 다른 401 포함)을 모두 버린다.
+    runSeq.current++;
+    setAuthExpired(true);
+    // 돌던 단원은 끝난 것이 아니므로 대기로 되돌린다. (진행 막대는 끝난 수만 센다)
+    setStates((prev) =>
+      Object.fromEntries(
+        Object.entries(prev).map(([id, st]) => [
+          id,
+          st.kind === "running" ? ({ kind: "waiting" } as SectionState) : st,
+        ]),
+      ),
+    );
+    scheduleLogin();
+  }
+
+  // 업로드 화면으로 다시 와도(뒤로 가기·새로고침) 이미 읽은 강의록 글자를 되살린다.
+  useEffect(() => {
+    const saved = loadLecture();
+    if (saved) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- 브라우저 저장값을 처음 한 번 읽는다.
+      setLecture((current) =>
+        current.kind === "idle" ? { kind: "ready", lecture: saved } : current,
+      );
+    }
+  }, []);
+
+  function handleSummary(file: File) {
+    setStart({ kind: "idle" });
+    setSummaryName(file.name);
+    if (!hasExt(file, SUMMARY_EXTS)) {
+      setSummaryFile(null);
+      setSummaryError(MSG.summaryFormat);
+      return;
+    }
+    if (file.size > SUMMARY_MAX_BYTES) {
+      setSummaryFile(null);
+      setSummaryError(MSG.tooBig);
+      return;
+    }
+    setSummaryFile(file);
+    setSummaryError(null);
+  }
+
+  function clearSummary() {
+    setStart({ kind: "idle" });
+    setSummaryFile(null);
+    setSummaryName(null);
+    setSummaryError(null);
+  }
+
+  function clearLecture() {
+    setStart({ kind: "idle" });
+    // 읽는 중이던 결과가 나중에 도착해도 버리도록 번호를 올린다.
+    readSeq.current++;
+    setLecture({ kind: "idle" });
+    clearSavedLecture();
+  }
+
+  async function handleLecture(file: File) {
+    setStart({ kind: "idle" });
+    const seq = ++readSeq.current;
+    clearSavedLecture();
+    if (!hasExt(file, LECTURE_EXTS)) {
+      setLecture({ kind: "error", fileName: file.name, message: MSG.lectureFormat });
+      return;
+    }
+    setLecture({ kind: "reading", fileName: file.name, done: 0, total: null });
+    try {
+      const result = await extractPages(file, (done, total) => {
+        if (seq === readSeq.current) {
+          setLecture({ kind: "reading", fileName: file.name, done, total });
+        }
+      });
+      if (seq !== readSeq.current) return;
+      if (result.isScanned) {
+        setLecture({ kind: "error", fileName: file.name, message: MSG.scanned });
+        return;
+      }
+      const saved: SavedLecture = {
+        fileName: file.name,
+        pages: result.pages,
+        numPages: result.numPages,
+        totalChars: result.totalChars,
+      };
+      // 저장이 안 돼도(용량 초과) 이번 화면에서는 그대로 쓸 수 있다.
+      saveLecture(saved);
+      setLecture({ kind: "ready", lecture: saved });
+    } catch {
+      // 암호 걸린 PDF 등 드문 경우도 모두 이 안내로 보여 준다.
+      if (seq !== readSeq.current) return;
+      setLecture({ kind: "error", fileName: file.name, message: MSG.other });
+    }
+  }
+
+  /** 단원 하나를 검사한다. retries만큼 잠깐 뒤 다시 하면 될 오류는 조용히 다시 시도한다. */
+  async function checkOne(target: Run, sectionId: string, seq: number, retries: number) {
+    setStates((prev) => ({ ...prev, [sectionId]: { kind: "running" } }));
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const issues = await checkSection(target.checkId, sectionId);
+        if (seq !== runSeq.current) return;
+        issuesRef.current.set(sectionId, issues);
+        setStates((prev) => ({ ...prev, [sectionId]: { kind: "done" } }));
+        return;
+      } catch (error) {
+        if (seq !== runSeq.current) return;
+        const kind = errorKindOf(error);
+        if (kind === "unauthorized") {
+          handleAuthExpired();
+          return;
+        }
+        if (attempt < retries && isRetryable(kind)) continue;
+        setStates((prev) => ({ ...prev, [sectionId]: { kind: "failed", errorKind: kind } }));
+        return;
+      }
+    }
+  }
+
+  /** 첫 단원은 혼자 보내고(서버가 강의록 캐시를 먼저 만들게), 끝나면 나머지를 동시에 보낸다. */
+  async function runAll(target: Run, seq: number) {
+    const [first, ...rest] = target.sections.map((s) => s.sectionId);
+    if (first === undefined) return;
+    await checkOne(target, first, seq, AUTO_RETRIES);
+    const queue = rest;
+    async function worker() {
+      while (queue.length > 0 && seq === runSeq.current) {
+        const sectionId = queue.shift()!;
+        await checkOne(target, sectionId, seq, AUTO_RETRIES);
+      }
+    }
+    await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+  }
+
+  async function handleStart() {
+    if (!summaryFile || lecture.kind !== "ready") return;
+    setStart({ kind: "starting" });
+    const seq = ++runSeq.current;
+    if (!(await isLoggedIn())) {
+      if (seq === runSeq.current) router.push(loginHref("/check"));
+      return;
+    }
+    try {
+      const result = await startCheck(
+        summaryFile,
+        lecture.lecture.pages,
+        lecture.lecture.fileName,
+      );
+      if (seq !== runSeq.current) return;
+      const next: Run = { checkId: result.checkId, sections: result.sections };
+      issuesRef.current = new Map();
+      finishedRef.current = false;
+      setStates(
+        Object.fromEntries(
+          result.sections.map((s) => [s.sectionId, { kind: "waiting" } as SectionState]),
+        ),
+      );
+      setRun(next);
+      setStart({ kind: "idle" });
+      void runAll(next, seq);
+    } catch (error) {
+      if (seq !== runSeq.current) return;
+      if (errorKindOf(error) === "unauthorized") {
+        setStart({ kind: "error", message: AUTH_EXPIRED_MSG });
+        scheduleLogin();
+        return;
+      }
+      setStart({
+        kind: "error",
+        message: error instanceof CheckError ? error.message : MSG.other,
+      });
+    }
+  }
+
+  function handleRetry(sectionId: string) {
+    if (!run || authExpired) return;
+    // 사용자가 누른 다시 검사는 한 번만 보낸다. (자동 재시도는 처음 검사에서만)
+    void checkOne(run, sectionId, runSeq.current, 0);
+  }
+
+  function handleBack() {
+    runSeq.current++;
+    setRun(null);
+    setStates({});
+    setStart({ kind: "idle" });
+  }
+
+  function finish(target: Run) {
+    if (finishedRef.current) return;
+    finishedRef.current = true;
+    // 결과를 받지 못한 단원 = 실패한 채로 건너뛴 단원
+    const failedSections = target.sections
+      .filter((s) => !issuesRef.current.has(s.sectionId))
+      .map((s) => s.title);
+    saveCheckResult({
+      result: mergeResult(target, issuesRef.current),
+      failedSections,
+    });
+    router.push("/results");
+  }
+
+  // 모든 단원이 ✓가 되면 결과를 합쳐 결과 화면으로 간다.
+  useEffect(() => {
+    if (!run || run.sections.length === 0) return;
+    const allDone = run.sections.every((s) => states[s.sectionId]?.kind === "done");
+    if (allDone) finish(run);
+  });
+
+  if (run) {
+    return (
+      <main className="flex flex-1 flex-col bg-surface text-ink">
+        <div className="page-shell">
+          <CheckProgress
+            sections={run.sections}
+            states={states}
+            onRetry={handleRetry}
+            onBack={handleBack}
+            onSkipFailed={() => finish(run)}
+            authExpired={authExpired}
+            onLogin={() => goToLogin()}
+          />
+        </div>
+      </main>
+    );
+  }
+
+  let lectureStatus: string | null = null;
+  if (lecture.kind === "reading") {
+    lectureStatus =
+      lecture.total === null
+        ? "읽는 중…"
+        : `읽는 중… ${lecture.done}/${lecture.total}`;
+  } else if (lecture.kind === "ready") {
+    lectureStatus = `${lecture.lecture.numPages}장 · ${lecture.lecture.totalChars.toLocaleString("ko-KR")}자 읽음`;
+  }
+
+  const starting = start.kind === "starting";
+  const quotaUsedUp = quotaNotice === "dailyLimit";
+  const canStart =
+    summaryFile !== null && lecture.kind === "ready" && !starting && !quotaUsedUp;
+
+  return (
+    <main className="flex flex-1 flex-col bg-surface text-ink">
+      <div className="page-shell gap-section">
+        <header className="flex flex-col gap-tight">
+          <h1 className="break-keep text-title font-bold tracking-tight sm:text-title-lg">
+            파일 올리기
+          </h1>
+          <p className="break-keep text-body text-muted">
+            정리본과 강의록 PDF를 하나씩 올려 주세요.
+          </p>
+        </header>
+
+        <div className="flex flex-col gap-block sm:flex-row">
+          <FileDropZone
+            label="정리본"
+            hint={`Word·PDF·TXT, ${SUMMARY_MAX_MB}MB까지`}
+            accept=".docx,.pdf,.txt"
+            fileName={summaryName}
+            status={summaryFile ? "준비됨" : null}
+            error={summaryError}
+            ready={summaryFile !== null}
+            disabled={starting}
+            onSelect={handleSummary}
+            onClear={clearSummary}
+          />
+          <FileDropZone
+            label="강의록"
+            hint="PDF만"
+            accept=".pdf,application/pdf"
+            fileName={
+              lecture.kind === "idle"
+                ? null
+                : lecture.kind === "ready"
+                  ? lecture.lecture.fileName
+                  : lecture.fileName
+            }
+            status={lectureStatus}
+            error={lecture.kind === "error" ? lecture.message : null}
+            ready={lecture.kind === "ready"}
+            disabled={starting}
+            onSelect={handleLecture}
+            onClear={clearLecture}
+          />
+        </div>
+
+        <div className="flex flex-col gap-item">
+          <QuotaNotice kind={quotaNotice} />
+          <button
+            type="button"
+            onClick={handleStart}
+            disabled={!canStart}
+            className="btn-primary sm:self-start"
+          >
+            {starting ? "시작하는 중…" : "검사 시작"}
+          </button>
+          {!canStart && !starting && !quotaUsedUp && (
+            <p className="break-keep text-small text-subtle">
+              두 파일이 모두 준비되면 누를 수 있어요.
+            </p>
+          )}
+          <RemainingChecks quota={quota} />
+          <div aria-live="polite">
+            {start.kind === "error" && (
+              <p role="alert" className="break-keep text-small text-danger">
+                {start.message}
+              </p>
+            )}
+          </div>
+        </div>
+      </div>
+    </main>
+  );
 }
