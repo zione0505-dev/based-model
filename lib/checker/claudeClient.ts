@@ -1,4 +1,4 @@
-// Claude 호출 경계. 실제 구현(fetch 또는 SDK)은 범위 밖. 명세: docs/specs/check-claude.md §3
+// Claude 호출 경계. 명세: docs/specs/check-claude.md §3, 실제 구현: docs/specs/claude-client.md
 
 export interface ClaudeRequest {
   /** ① 지시문. 입력과 상관없이 고정 */
@@ -9,6 +9,28 @@ export interface ClaudeRequest {
   userContent: string;
 }
 
+export interface ClaudeUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheCreationInputTokens: number;
+  cacheReadInputTokens: number;
+}
+
+export interface ClaudeResponse {
+  text: string;
+  /** 실제 클라이언트는 항상 채운다 (R-CL-33). 테스트용 가짜 클라이언트는 생략할 수 있다 */
+  usage?: ClaudeUsage;
+  /** 실제로 응답한 모델 ID. fallback이 일어나면 요청한 모델과 다르다 (R-CL-34) */
+  model?: string;
+}
+
+export interface ClaudeCallOptions {
+  /** 이 호출의 시도 1번당 타임아웃(ms). checkSection이 남은 예산 이하로 준다 (R-C1-28) */
+  timeoutMs: number;
+  /** 목차 예산이 끝나면 abort된다 (R-C1-29) */
+  signal: AbortSignal;
+}
+
 export interface ClaudeClient {
-  complete(req: ClaudeRequest): Promise<{ text: string }>;
+  complete(req: ClaudeRequest, options?: ClaudeCallOptions): Promise<ClaudeResponse>;
 }

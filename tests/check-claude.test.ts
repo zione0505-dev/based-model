@@ -1,10 +1,23 @@
 // 명세: docs/specs/check-claude.md
 // 판단 품질은 여기서 검사하지 않는다. 프롬프트 조립·검증·근거 검증·재시도·ID/요약 부여만 확인한다.
 // 강의록·정리본은 실제 학습자료가 아닌 [예시] 문장을 쓴다.
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { checkSection } from "../lib/checker/checkSection";
-import type { ClaudeClient, ClaudeRequest } from "../lib/checker/claudeClient";
-import { CheckInputError, ClaudeOutputParseError } from "../lib/checker/errors";
+import type {
+  ClaudeCallOptions,
+  ClaudeClient,
+  ClaudeRequest,
+  ClaudeResponse,
+  ClaudeUsage,
+} from "../lib/checker/claudeClient";
+import { CheckInputError, ClaudeOutputParseError, ClaudeTimeoutError } from "../lib/checker/errors";
+import {
+  MAX_RETRIES,
+  PARSE_MAX_ATTEMPTS,
+  PARSE_RETRY_MIN_REMAINING_MS,
+  REQUEST_TIMEOUT_MS,
+  SECTION_DEADLINE_MS,
+} from "../lib/checker/limits";
 import { buildPrompt, PROMPT_VERSION, SYSTEM_PROMPT } from "../lib/checker/prompt";
 import type { CheckSectionInput, DropReason } from "../lib/checker/types";
 import { normalizeForQuote, verifyQuote } from "../lib/checker/verifyQuote";
@@ -82,16 +95,19 @@ function reply(items: unknown[]): string {
   return JSON.stringify({ issues: items });
 }
 
-/** 정해 둔 응답을 차례로 돌려주고, 받은 요청을 기록한다 */
+/** 정해 둔 응답을 차례로 돌려주고, 받은 요청과 옵션을 기록한다 */
 class FakeClient implements ClaudeClient {
   readonly calls: ClaudeRequest[] = [];
-  constructor(private readonly responses: (string | Error)[]) {}
-  async complete(req: ClaudeRequest): Promise<{ text: string }> {
+  readonly options: (ClaudeCallOptions | undefined)[] = [];
+  constructor(private readonly responses: (string | Error | ClaudeResponse)[]) {}
+  async complete(req: ClaudeRequest, options?: ClaudeCallOptions): Promise<ClaudeResponse> {
     this.calls.push(req);
+    this.options.push(options);
     const r = this.responses[this.calls.length - 1];
     if (r === undefined) throw new Error("FakeClient: 준비된 응답이 없습니다");
     if (r instanceof Error) throw r;
-    return { text: r };
+    if (typeof r === "string") return { text: r };
+    return r;
   }
 }
 
@@ -365,6 +381,15 @@ describe("5.3 호출, 파싱, 재시도", () => {
     expect(client.calls).toHaveLength(1);
   });
 
+  it("R-C1-28 client.complete에 { timeoutMs, signal }을 넘긴다", async () => {
+    const { client } = await run([item()]);
+    expect(client.options).toHaveLength(1);
+    const opts = client.options[0];
+    expect(opts?.timeoutMs).toBe(REQUEST_TIMEOUT_MS);
+    expect(opts?.signal).toBeInstanceOf(AbortSignal);
+    expect(opts?.signal.aborted).toBe(false);
+  });
+
   it("R-C1-26 파싱 실패 오류 메시지에 응답 원문·강의록·정리본 텍스트가 없다", async () => {
     const raw = "SECRET-RAW-OUTPUT 이완기말 용적";
     const client = new FakeClient([raw, raw]);
@@ -374,6 +399,217 @@ describe("5.3 호출, 파싱, 재시도", () => {
     expect(err.message).not.toContain("이완기말");
     expect(err.message).not.toContain("심박출량");
     expect(err.message).not.toContain("[예시]");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5.3 시간 예산 (가짜 시계)
+// ---------------------------------------------------------------------------
+
+/** 각 호출이 끝나는 방식: afterMs 뒤 응답/오류, 또는 끝나지 않음(abort되면 reject) */
+type Step = { afterMs: number; text?: string; error?: Error } | "hang";
+
+/**
+ * 가짜 시계 위에서 도는 클라이언트. 실제 SDK처럼 signal이 abort되면 자기 타이머를 지우고 reject한다.
+ * checkSection은 예산 계산에 Date.now()를 쓴다고 가정한다(vi.useFakeTimers가 Date를 대신한다).
+ */
+class ScriptedClient implements ClaudeClient {
+  readonly calls: ClaudeRequest[] = [];
+  readonly options: (ClaudeCallOptions | undefined)[] = [];
+  constructor(private readonly steps: Step[]) {}
+  complete(req: ClaudeRequest, options?: ClaudeCallOptions): Promise<ClaudeResponse> {
+    this.calls.push(req);
+    this.options.push(options);
+    const step = this.steps[this.calls.length - 1];
+    return new Promise<ClaudeResponse>((resolve, reject) => {
+      if (step === undefined) {
+        reject(new Error("ScriptedClient: 준비된 단계가 없습니다"));
+        return;
+      }
+      if (step === "hang") {
+        options?.signal.addEventListener("abort", () => reject(new Error("[예시] aborted")));
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (step.error) reject(step.error);
+        else resolve({ text: step.text ?? reply([item()]) });
+      }, step.afterMs);
+      options?.signal.addEventListener("abort", () => {
+        clearTimeout(timer);
+        reject(new Error("[예시] aborted"));
+      });
+    });
+  }
+}
+
+/** 프로미스가 끝났는지 기록한다. 바로 catch를 달아 처리되지 않은 rejection을 막는다 */
+function track<T>(p: Promise<T>) {
+  const state: { done: boolean; value?: T; error?: unknown } = { done: false };
+  p.then(
+    (v) => {
+      state.done = true;
+      state.value = v;
+    },
+    (e: unknown) => {
+      state.done = true;
+      state.error = e;
+    },
+  );
+  return state;
+}
+
+/** 진짜 setImmediate로 한 바퀴 돌려 unhandledRejection 이벤트가 나올 기회를 준다 */
+async function flushRealTicks() {
+  for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r));
+}
+
+describe("5.3 시간 예산 (가짜 시계)", () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+
+  function useClock() {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    unhandled.length = 0;
+    process.on("unhandledRejection", onUnhandled);
+  }
+
+  afterEach(() => {
+    process.off("unhandledRejection", onUnhandled);
+    vi.useRealTimers();
+  });
+
+  it("R-C1-27 시간·재시도 상수는 limits.ts에 명세 값으로 있다", () => {
+    expect(REQUEST_TIMEOUT_MS).toBe(60_000);
+    expect(MAX_RETRIES).toBe(1);
+    expect(SECTION_DEADLINE_MS).toBe(240_000);
+    expect(PARSE_MAX_ATTEMPTS).toBe(2);
+    expect(PARSE_RETRY_MIN_REMAINING_MS).toBe(30_000);
+  });
+
+  it("R-C1-28 둘째 호출의 timeoutMs는 남은 예산(40초)으로 줄어든다", async () => {
+    useClock();
+    const client = new ScriptedClient([
+      { afterMs: 200_000, text: "not json" },
+      { afterMs: 10_000 },
+    ]);
+    const state = track(checkSection(makeInput(), client));
+    await vi.advanceTimersByTimeAsync(210_000);
+
+    expect(state.error).toBeUndefined();
+    expect(state.done).toBe(true);
+    expect(client.calls).toHaveLength(2);
+    expect(client.calls[1]).toEqual(client.calls[0]);
+    expect(client.options[0]?.timeoutMs).toBe(60_000);
+    expect(client.options[1]?.timeoutMs).toBe(40_000);
+    expect(client.options[1]?.signal.aborted).toBe(false);
+  });
+
+  it("R-C1-23 (예산) 첫 응답이 215초 뒤 파싱 실패 → 재시도 없이 ClaudeOutputParseError(attempts 1)", async () => {
+    useClock();
+    const client = new ScriptedClient([{ afterMs: 215_000, text: "not json" }, { afterMs: 1_000 }]);
+    const state = track(checkSection(makeInput(), client));
+    await vi.advanceTimersByTimeAsync(215_000);
+
+    expect(state.done).toBe(true);
+    expect(state.error).toBeInstanceOf(ClaudeOutputParseError);
+    expect((state.error as ClaudeOutputParseError).attempts).toBe(1);
+    expect(client.calls).toHaveLength(1);
+  });
+
+  it("R-C1-23 (예산) 첫 응답이 210초 뒤 파싱 실패 → 남은 30초로 재시도한다(경계 포함)", async () => {
+    useClock();
+    const client = new ScriptedClient([{ afterMs: 210_000, text: "not json" }, { afterMs: 5_000 }]);
+    const state = track(checkSection(makeInput(), client));
+    await vi.advanceTimersByTimeAsync(215_000);
+
+    expect(state.error).toBeUndefined();
+    expect(state.done).toBe(true);
+    expect(client.calls).toHaveLength(2);
+    expect(client.options[1]?.timeoutMs).toBe(30_000);
+  });
+
+  it("R-C1-29 client가 끝나지 않으면 240초에 ClaudeTimeoutError(attempts 1), signal abort", async () => {
+    useClock();
+    const client = new ScriptedClient(["hang"]);
+    const state = track(checkSection(makeInput(), client));
+
+    await vi.advanceTimersByTimeAsync(239_999);
+    expect(state.done).toBe(false);
+    expect(client.options[0]?.signal.aborted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(state.done).toBe(true);
+    expect(state.error).toBeInstanceOf(ClaudeTimeoutError);
+    const err = state.error as ClaudeTimeoutError;
+    expect(err.code).toBe("CLAUDE_TIMEOUT");
+    expect(err.attempts).toBe(1);
+    expect(err.deadlineMs).toBe(SECTION_DEADLINE_MS);
+    expect(client.options[0]?.signal.aborted).toBe(true);
+
+    await flushRealTicks();
+    expect(unhandled).toEqual([]);
+  });
+
+  it("R-C1-29 첫 응답 100초 뒤 파싱 실패, 둘째가 끝나지 않음 → 240초에 attempts 2", async () => {
+    useClock();
+    const client = new ScriptedClient([{ afterMs: 100_000, text: "not json" }, "hang"]);
+    const state = track(checkSection(makeInput(), client));
+
+    await vi.advanceTimersByTimeAsync(239_999);
+    expect(state.done).toBe(false);
+    expect(client.calls).toHaveLength(2);
+    expect(client.options[1]?.timeoutMs).toBe(60_000);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(state.error).toBeInstanceOf(ClaudeTimeoutError);
+    expect((state.error as ClaudeTimeoutError).attempts).toBe(2);
+    expect(client.options[1]?.signal.aborted).toBe(true);
+
+    await flushRealTicks();
+    expect(unhandled).toEqual([]);
+  });
+
+  it("R-C1-29 예산이 끝난 뒤 client가 응답해도 결과는 시간 초과 그대로다", async () => {
+    useClock();
+    // signal을 무시하고 250초 뒤에 응답하는 클라이언트
+    const late: ClaudeClient & { calls: number } = {
+      calls: 0,
+      complete() {
+        this.calls++;
+        return new Promise((resolve) => setTimeout(() => resolve({ text: reply([item()]) }), 250_000));
+      },
+    };
+    const state = track(checkSection(makeInput(), late));
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(state.error).toBeInstanceOf(ClaudeTimeoutError);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(state.error).toBeInstanceOf(ClaudeTimeoutError);
+    expect(late.calls).toBe(1);
+  });
+
+  it("R-C1-25 예산 안에서 client가 throw하면 그 오류를 그대로 전달한다", async () => {
+    useClock();
+    const boom = new Error("[예시] 529 overloaded");
+    const client = new ScriptedClient([{ afterMs: 50_000, error: boom }]);
+    const state = track(checkSection(makeInput(), client));
+    await vi.advanceTimersByTimeAsync(50_000);
+    expect(state.error).toBe(boom);
+    expect(client.calls).toHaveLength(1);
+  });
+
+  it.each<[string, Step[], number]>([
+    ["성공", [{ afterMs: 10_000 }], 10_000],
+    ["두 번 파싱 실패", [{ afterMs: 10_000, text: "x" }, { afterMs: 10_000, text: "y" }], 20_000],
+    ["client 오류", [{ afterMs: 10_000, error: new Error("[예시] 500") }], 10_000],
+    ["시간 초과", ["hang"], 240_000],
+  ])("R-C1-27 (타이머) %s 뒤 남은 타이머가 없다", async (_label, steps, ms) => {
+    useClock();
+    const client = new ScriptedClient(steps);
+    const state = track(checkSection(makeInput(), client));
+    await vi.advanceTimersByTimeAsync(ms);
+    expect(state.done).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 
@@ -744,8 +980,9 @@ describe("5.7 기록", () => {
     expect(two.log.attempts).toBe(2);
   });
 
-  it("R-C1-63 log에는 숫자·불리언·null·PROMPT_VERSION·skipped 값만, 텍스트 조각 없음", async () => {
-    const { log } = await run(mixed);
+  it("R-C1-63 log에는 숫자·불리언·null·PROMPT_VERSION·skipped 값·응답 모델만, 텍스트 조각 없음", async () => {
+    const client = new FakeClient([{ text: reply(mixed), model: "claude-sonnet-5-5", usage: usage(1, 2, 3, 4) }]);
+    const { log } = await checkSection(makeInput(), client);
     const values: unknown[] = [];
     const walk = (v: unknown) => {
       if (v !== null && typeof v === "object") Object.values(v).forEach(walk);
@@ -758,7 +995,8 @@ describe("5.7 기록", () => {
         typeof v === "boolean" ||
         v === null ||
         v === PROMPT_VERSION ||
-        v === "no_paragraphs";
+        v === "no_paragraphs" ||
+        v === "claude-sonnet-5-5";
       expect(ok, `허용되지 않는 log 값: ${String(v)}`).toBe(true);
     }
     const dump = JSON.stringify(log);
@@ -766,4 +1004,53 @@ describe("5.7 기록", () => {
       expect(dump).not.toContain(fragment);
     }
   });
+
+  it("R-C1-64 usage는 모든 시도의 필드별 합", async () => {
+    const client = new FakeClient([
+      { text: "not json", usage: usage(1, 2, 3, 4) },
+      { text: reply([item()]), usage: usage(10, 20, 30, 40) },
+    ]);
+    const { log } = await checkSection(makeInput(), client);
+    expect(log.usage).toEqual(usage(11, 22, 33, 44));
+    expect(log.usage.cacheReadInputTokens > 0).toBe(true);
+  });
+
+  it("R-C1-64 응답에 usage가 없으면 0으로 더한다", async () => {
+    const { log } = await run([item()]);
+    expect(log.usage).toEqual(usage(0, 0, 0, 0));
+  });
+
+  it("R-C1-64·65 호출하지 않으면 usage 모두 0, model null", async () => {
+    const input = makeInput({
+      note: { fileName: "예시.docx", format: "docx", paragraphs: [{ id: "p001", text: "  " }] },
+    });
+    const client = new FakeClient([]);
+    const { log } = await checkSection(input, client);
+    expect(log.attempts).toBe(0);
+    expect(log.usage).toEqual(usage(0, 0, 0, 0));
+    expect(log.model).toBeNull();
+  });
+
+  it("R-C1-65 model은 마지막 응답의 값", async () => {
+    const client = new FakeClient([
+      { text: "not json", model: "claude-sonnet-5-5" },
+      { text: reply([item()]), model: "claude-sonnet-5" },
+    ]);
+    const { log } = await checkSection(makeInput(), client);
+    expect(log.model).toBe("claude-sonnet-5");
+  });
+
+  it("R-C1-65 응답에 model이 없으면 null", async () => {
+    const { log } = await run([item()]);
+    expect(log.model).toBeNull();
+  });
 });
+
+function usage(input: number, output: number, creation: number, read: number): ClaudeUsage {
+  return {
+    inputTokens: input,
+    outputTokens: output,
+    cacheCreationInputTokens: creation,
+    cacheReadInputTokens: read,
+  };
+}

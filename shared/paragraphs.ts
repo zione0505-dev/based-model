@@ -7,7 +7,11 @@ import { DOMParser, type Node as XmlNode } from "@xmldom/xmldom";
 
 export type Paragraph = { id: string; text: string; isEmpty: boolean };
 
+/** 제목 수준을 더한 문단 (4.5절). 0 = 제목 1, 본문은 null */
+export type OutlinedParagraph = Paragraph & { outlineLevel: number | null };
+
 const DOCUMENT_PATH = "word/document.xml";
+const STYLES_PATH = "word/styles.xml";
 
 /** WordprocessingML 네임스페이스 (Transitional, Strict) */
 const W_NS = new Set([
@@ -44,6 +48,11 @@ function isMc(node: XmlNode, localName: string): boolean {
 
 function readDocumentXml(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
+  return strFromU8(unzipPart(bytes, DOCUMENT_PATH));
+}
+
+/** zip에서 document.xml 하나를 꺼낸다. 오류는 R-P-20, R-P-21 */
+function unzipPart(bytes: Uint8Array, path: typeof DOCUMENT_PATH): Uint8Array {
   // zip 로컬 헤더(PK\x03\x04) 또는 빈 zip의 끝 레코드(PK\x05\x06)로 시작해야 한다. (R-P-20)
   const isZipSignature =
     bytes.length >= 4 &&
@@ -56,18 +65,18 @@ function readDocumentXml(buf: ArrayBuffer): string {
 
   let files: Record<string, Uint8Array>;
   try {
-    files = unzipSync(bytes, { filter: (f) => f.name === DOCUMENT_PATH });
+    files = unzipSync(bytes, { filter: (f) => f.name === path });
   } catch (e) {
     const reason = e instanceof Error ? e.message : String(e);
     throw new Error(`docx 파일을 열 수 없습니다: zip 압축을 풀지 못했습니다 (${reason}).`);
   }
 
-  const doc = files[DOCUMENT_PATH];
+  const doc = files[path];
   if (!doc) {
     // R-P-21
-    throw new Error(`docx 파일에 ${DOCUMENT_PATH}이(가) 없습니다. Word 문서가 맞는지 확인하세요.`);
+    throw new Error(`docx 파일에 ${path}이(가) 없습니다. Word 문서가 맞는지 확인하세요.`);
   }
-  return strFromU8(doc);
+  return doc;
 }
 
 function findBody(xml: string): XmlNode {
@@ -93,7 +102,7 @@ function findBody(xml: string): XmlNode {
   throw new Error("document.xml에 w:document/w:body가 없습니다.");
 }
 
-type Collected = { parts: string[] };
+type Collected = { parts: string[]; el: XmlNode };
 
 /**
  * 문서 순서(깊이 우선 전위)로 w:p를 모은다.
@@ -108,7 +117,7 @@ function collect(node: XmlNode, current: Collected | null, inMoveFrom: boolean, 
     if (isMc(child, "Fallback")) continue;
 
     if (isW(child, "p")) {
-      const para: Collected = { parts: [] };
+      const para: Collected = { parts: [], el: child };
       out.push(para);
       collect(child, para, inMoveFrom, out);
       continue;
@@ -137,14 +146,138 @@ function collect(node: XmlNode, current: Collected | null, inMoveFrom: boolean, 
   }
 }
 
-export async function splitDocxParagraphs(buf: ArrayBuffer): Promise<Paragraph[]> {
+function collectDocx(buf: ArrayBuffer): Collected[] {
   const body = findBody(readDocumentXml(buf));
   const collected: Collected[] = [];
   collect(body, null, false, collected);
-  return collected.map((c, i) => {
-    const text = c.parts.join("");
-    return { id: paragraphId(i + 1), text, isEmpty: BLANK.test(text) };
-  });
+  return collected;
+}
+
+function toParagraph(c: Collected, i: number): Paragraph {
+  const text = c.parts.join("");
+  return { id: paragraphId(i + 1), text, isEmpty: BLANK.test(text) };
+}
+
+export async function splitDocxParagraphs(buf: ArrayBuffer): Promise<Paragraph[]> {
+  return collectDocx(buf).map(toParagraph);
+}
+
+// ---------------------------------------------------------------------------
+// docx 제목 수준 (4.5절)
+// ---------------------------------------------------------------------------
+
+type StyleInfo = { basedOn: string | null; outline: number | undefined };
+type Styles = { byId: Map<string, StyleInfo>; defaultId: string | null };
+
+/** w: 네임스페이스 속성 값 */
+function wAttr(node: XmlNode, localName: string): string | null {
+  const el = node as unknown as { attributes?: { length: number; item(i: number): XmlNode | null } };
+  const attrs = el.attributes;
+  if (!attrs) return null;
+  for (let i = 0; i < attrs.length; i++) {
+    const a = attrs.item(i);
+    if (a && a.localName === localName && a.namespaceURI !== null && W_NS.has(a.namespaceURI)) {
+      return a.nodeValue;
+    }
+  }
+  return null;
+}
+
+function wChild(node: XmlNode, localName: string): XmlNode | null {
+  for (let c = node.firstChild; c; c = c.nextSibling) {
+    if (isW(c, localName)) return c;
+  }
+  return null;
+}
+
+/**
+ * pPr 직속 w:outlineLvl 값. 0~9 정수면 그 값, 없거나 잘못된 값이면 undefined. (R-P-43, R-P-45)
+ * w:pPrChange 안의 w:pPr은 직속 자식이 아니므로 보지 않는다.
+ */
+function outlineOf(pPr: XmlNode | null): number | undefined {
+  if (!pPr) return undefined;
+  const lvl = wChild(pPr, "outlineLvl");
+  if (!lvl) return undefined;
+  const val = wAttr(lvl, "val");
+  if (val === null || !/^\d+$/.test(val)) return undefined;
+  const n = Number(val);
+  return n <= 9 ? n : undefined;
+}
+
+/** styles.xml을 읽는다. 없거나 깨졌으면 null (R-P-48) */
+function readStyles(buf: ArrayBuffer): Styles | null {
+  let xml: string;
+  try {
+    const files = unzipSync(new Uint8Array(buf), { filter: (f) => f.name === STYLES_PATH });
+    const bytes = files[STYLES_PATH];
+    if (!bytes) return null;
+    xml = strFromU8(bytes);
+  } catch {
+    return null;
+  }
+
+  let root: XmlNode | null;
+  try {
+    const parser = new DOMParser({
+      onError: (level, msg) => {
+        if (level !== "warning") throw new Error(msg);
+      },
+    });
+    root = parser.parseFromString(xml, "text/xml").documentElement;
+  } catch {
+    return null;
+  }
+  if (!root || !isW(root, "styles")) return null;
+
+  const byId = new Map<string, StyleInfo>();
+  let defaultId: string | null = null;
+  for (let c = root.firstChild; c; c = c.nextSibling) {
+    if (!isW(c, "style") || wAttr(c, "type") !== "paragraph") continue;
+    const id = wAttr(c, "styleId");
+    if (id === null) continue;
+    if (!byId.has(id)) {
+      const basedOnEl = wChild(c, "basedOn");
+      byId.set(id, {
+        basedOn: basedOnEl ? wAttr(basedOnEl, "val") : null,
+        outline: outlineOf(wChild(c, "pPr")),
+      });
+    }
+    const def = wAttr(c, "default");
+    if (defaultId === null && (def === "1" || def === "true" || def === "on")) defaultId = id;
+  }
+  return { byId, defaultId };
+}
+
+/** 문단 하나의 제목 수준 (R-P-43, R-P-44, R-P-46) */
+function outlineLevelOf(p: XmlNode, styles: Styles | null): number | null {
+  const pPr = wChild(p, "pPr");
+  let found = outlineOf(pPr);
+
+  if (found === undefined && styles) {
+    const pStyle = pPr ? wChild(pPr, "pStyle") : null;
+    const styleId = pStyle ? wAttr(pStyle, "val") : null;
+    let cur = styleId !== null && styles.byId.has(styleId) ? styleId : styles.defaultId;
+    const seen = new Set<string>();
+    while (cur !== null && !seen.has(cur)) {
+      seen.add(cur);
+      const st = styles.byId.get(cur);
+      if (!st) break;
+      if (st.outline !== undefined) {
+        found = st.outline;
+        break;
+      }
+      cur = st.basedOn;
+    }
+  }
+
+  return found === undefined || found === 9 ? null : found;
+}
+
+export async function splitDocxOutline(buf: ArrayBuffer): Promise<OutlinedParagraph[]> {
+  // 문단 목록과 오류는 splitDocxParagraphs와 같은 경로로 만든다. (R-P-41)
+  const collected = collectDocx(buf);
+  const styles = readStyles(buf);
+  return collected.map((c, i) => ({ ...toParagraph(c, i), outlineLevel: outlineLevelOf(c.el, styles) }));
 }
 
 // ---------------------------------------------------------------------------
@@ -174,4 +307,9 @@ export function splitTextParagraphs(text: string): Paragraph[] {
     text: group.join("\n").trim(),
     isEmpty: false,
   }));
+}
+
+export function splitTextOutline(text: string): OutlinedParagraph[] {
+  // R-P-50
+  return splitTextParagraphs(text).map((p) => ({ ...p, outlineLevel: null }));
 }

@@ -5,8 +5,11 @@ import { fileURLToPath } from "node:url";
 import { strToU8, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import {
+  splitDocxOutline,
   splitDocxParagraphs,
+  splitTextOutline,
   splitTextParagraphs,
+  type OutlinedParagraph,
   type Paragraph,
 } from "../shared/paragraphs";
 
@@ -45,13 +48,18 @@ function toArrayBuffer(u8: Uint8Array): ArrayBuffer {
   return ab;
 }
 
+/** 이 파일에서 만든 모든 docx 입력. R-P-41(두 함수 결과 일치)을 기존 테스트 입력 전부로 확인하는 데 쓴다 */
+const recordedDocx: { name: string; buf: ArrayBuffer }[] = [];
+
 /** 파일 이름 → 내용(문자열)으로 zip을 만들어 ArrayBuffer로 반환 */
 function makeZip(files: Record<string, string>): ArrayBuffer {
   const entries: Record<string, Uint8Array> = {};
   for (const [name, content] of Object.entries(files)) {
     entries[name] = strToU8(content);
   }
-  return toArrayBuffer(zipSync(entries));
+  const buf = toArrayBuffer(zipSync(entries));
+  recordedDocx.push({ name: expect.getState().currentTestName ?? "(unknown)", buf });
+  return buf;
 }
 
 /** w:body 내용으로 최소 docx를 만든다. extra로 다른 파트를 추가할 수 있다. */
@@ -461,7 +469,7 @@ describe("R-P-18 mc:AlternateContent는 Choice만 (시나리오 5)", () => {
   });
 });
 
-describe("R-P-19 글상자 안 문단 포함 [미정: C와 합의 필요]", () => {
+describe("R-P-19 글상자 안 문단 포함 (확정: C와 합의)", () => {
   it("w:txbxContent 안 문단도 번호를 받는다", async () => {
     const body =
       p("앞") + `<w:p>${textboxRun(p("글상자 첫 줄"), p(""), p("글상자 셋째 줄"))}</w:p>` + p("뒤");
@@ -607,5 +615,413 @@ describe("R-P-34 txt ID는 p001부터", () => {
   it("\\r\\n 입력에서도 p001부터 순서대로 번호를 매긴다", () => {
     const result = splitTextParagraphs("\r\n\r\n가\r\n\r\n나\r\n\r\n다\r\n");
     expect(ids(result)).toEqual(["p001", "p002", "p003"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4.5 제목 수준 (splitDocxOutline, splitTextOutline)
+// ---------------------------------------------------------------------------
+
+const W_ATTR = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
+
+type StyleOpts = {
+  name?: string;
+  basedOn?: string;
+  /** w:outlineLvl/@w:val. undefined면 요소 없음, "" 이면 val 속성 없는 요소 */
+  outline?: string;
+  isDefault?: boolean;
+  type?: string;
+};
+
+function style(id: string, o: StyleOpts = {}): string {
+  const attrs =
+    `w:type="${o.type ?? "paragraph"}" w:styleId="${id}"` + (o.isDefault ? ' w:default="1"' : "");
+  const outline =
+    o.outline === undefined ? "" : o.outline === "" ? "<w:outlineLvl/>" : `<w:outlineLvl w:val="${o.outline}"/>`;
+  return (
+    `<w:style ${attrs}>` +
+    `<w:name w:val="${o.name ?? id}"/>` +
+    (o.basedOn ? `<w:basedOn w:val="${o.basedOn}"/>` : "") +
+    `<w:pPr>${outline}</w:pPr>` +
+    "</w:style>"
+  );
+}
+
+function stylesXml(...styles: string[]): string {
+  return (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    `<w:styles ${W_ATTR}>${styles.join("")}</w:styles>`
+  );
+}
+
+/** 스타일 파트를 함께 넣은 docx */
+function makeStyledDocx(body: string, styles: string | null, extra: Record<string, string> = {}): ArrayBuffer {
+  return makeDocx(body, styles === null ? extra : { "word/styles.xml": styles, ...extra });
+}
+
+/** 문단 속성(pPr 내용)을 가진 한 런짜리 문단 */
+function pp(text: string, pPr: string): string {
+  return `<w:p><w:pPr>${pPr}</w:pPr><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`;
+}
+
+const lvl = (v: string): string => `<w:outlineLvl w:val="${v}"/>`;
+const pStyle = (id: string): string => `<w:pStyle w:val="${id}"/>`;
+
+function levels(ps: OutlinedParagraph[]): (number | null)[] {
+  return ps.map((x) => x.outlineLevel);
+}
+
+function strip(ps: Paragraph[]): Paragraph[] {
+  return ps.map(({ id, text, isEmpty }) => ({ id, text, isEmpty }));
+}
+
+/** 두 함수가 같은 결과를 내거나, 같은 메시지로 실패하는지 확인 */
+async function expectSameAsParagraphs(buf: ArrayBuffer, label: string): Promise<void> {
+  let base: Paragraph[] | null = null;
+  let baseError: string | null = null;
+  try {
+    base = await splitDocxParagraphs(buf);
+  } catch (e) {
+    baseError = e instanceof Error ? e.message : String(e);
+  }
+  if (baseError !== null) {
+    await expect(splitDocxOutline(buf), label).rejects.toThrow(baseError);
+    return;
+  }
+  const outlined = await splitDocxOutline(buf);
+  expect(strip(outlined), label).toEqual(base);
+}
+
+/** 표·중첩 표·콘텐츠 컨트롤·글상자(Choice/Fallback)·변경 추적·탭/줄바꿈·빈 문단·제목 스타일이 섞인 문서 */
+const MIXED_BODY =
+  pp("문서 제목", pStyle("Title")) +
+  p("") +
+  pp("1장 심장", pStyle("H1")) +
+  tbl(
+    tr(
+      tc(pp("셀 제목", pStyle("H2")), tbl(tr(tc(p("중첩 셀"), p(""))))),
+      tc(p("옆 셀")),
+    ),
+  ) +
+  "<w:sdt><w:sdtPr/><w:sdtContent>" + p("컨트롤 안") + "</w:sdtContent></w:sdt>" +
+  "<w:p><w:r><w:t>글상자 앞</w:t></w:r>" +
+  alternateTextboxRun(pp("글상자 제목", pStyle("H2")), p(""), p("글상자 본문")) +
+  "<w:r><w:t>글상자 뒤</w:t></w:r></w:p>" +
+  "<w:p><w:ins><w:r><w:t>삽입</w:t></w:r></w:ins><w:del><w:r><w:delText>삭제</w:delText></w:r></w:del><w:r><w:t>유지</w:t></w:r></w:p>" +
+  "<w:p><w:pPr>" + pStyle("H1") + "</w:pPr><w:moveFrom><w:r><w:t>옮기기 전</w:t></w:r></w:moveFrom></w:p>" +
+  "<w:p><w:moveTo><w:r><w:t>옮긴 뒤</w:t></w:r></w:moveTo></w:p>" +
+  "<w:p><w:r><w:t>탭</w:t><w:tab/><w:t>뒤</w:t><w:br/><w:t>다음 줄</w:t></w:r></w:p>" +
+  "<w:p><w:r><w:t>본문 안 글상자</w:t></w:r>" + textboxRun(pp("안쪽 제목", lvl("2"))) + "</w:p>" +
+  pp("2장 혈관", pStyle("H1"));
+
+const MIXED_STYLES = stylesXml(
+  style("Normal", { isDefault: true }),
+  style("Title", { basedOn: "Normal", outline: "0" }),
+  style("H1", { name: "heading 1", basedOn: "Normal", outline: "1" }),
+  style("H2", { name: "heading 2", basedOn: "H1", outline: "2" }),
+);
+
+describe("R-P-40 제목 수준 export", () => {
+  it("splitDocxOutline·splitTextOutline을 export하고 OutlinedParagraph 형태를 반환한다", async () => {
+    expect(typeof splitDocxOutline).toBe("function");
+    expect(typeof splitTextOutline).toBe("function");
+
+    const docxResult = splitDocxOutline(makeDocx(p("가")));
+    expect(docxResult).toBeInstanceOf(Promise);
+    const fromDocx: OutlinedParagraph[] = await docxResult;
+    const fromText: OutlinedParagraph[] = splitTextOutline("가");
+
+    for (const para of [...fromDocx, ...fromText]) {
+      expect(Object.keys(para).sort()).toEqual(["id", "isEmpty", "outlineLevel", "text"]);
+    }
+  });
+
+  it("기존 splitDocxParagraphs 결과에는 outlineLevel이 생기지 않는다", async () => {
+    const result = await splitDocxParagraphs(makeStyledDocx(pp("제목", lvl("0")), null));
+    expect(Object.keys(result[0]).sort()).toEqual(["id", "isEmpty", "text"]);
+  });
+});
+
+describe("R-P-41 splitDocxParagraphs와 id·text·isEmpty가 항상 같음", () => {
+  it("표·중첩 표·sdt·글상자(Choice/Fallback)·변경 추적·탭/줄바꿈·제목 스타일이 섞인 문서", async () => {
+    const buf = makeStyledDocx(MIXED_BODY, MIXED_STYLES);
+    const base = await splitDocxParagraphs(buf);
+    const outlined = await splitDocxOutline(buf);
+    expect(strip(outlined)).toEqual(base);
+    // 고정값도 함께 확인: 문단 수와 몇몇 문단의 수준
+    expect(outlined.length).toBe(base.length);
+    const byText = (t: string) => outlined.find((x) => x.text === t);
+    expect(byText("문서 제목")?.outlineLevel).toBe(0);
+    expect(byText("1장 심장")?.outlineLevel).toBe(1);
+    expect(byText("셀 제목")?.outlineLevel).toBe(2);
+    expect(byText("글상자 제목")?.outlineLevel).toBe(2);
+    expect(byText("안쪽 제목")?.outlineLevel).toBe(2);
+    expect(byText("옆 셀")?.outlineLevel).toBeNull();
+  });
+
+  it("styles.xml이 없을 때도 같다", async () => {
+    await expectSameAsParagraphs(makeStyledDocx(MIXED_BODY, null), "styles 없음");
+  });
+
+  it("오류 입력(R-P-20~22)에서 같은 메시지로 실패한다", async () => {
+    const inputs: [string, ArrayBuffer][] = [
+      ["텍스트 바이트", toArrayBuffer(strToU8("docx 아님"))],
+      ["빈 버퍼", new ArrayBuffer(0)],
+      ["깨진 zip", toArrayBuffer(new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00, 0x01, 0x02]))],
+      ["document.xml 없음", makeZip({ "[Content_Types].xml": CONTENT_TYPES, "word/styles.xml": MIXED_STYLES })],
+      ["XML 아님", makeZip({ "word/document.xml": "XML 아님", "word/styles.xml": MIXED_STYLES })],
+      ["body 없음", makeZip({ "word/document.xml": `<w:document ${NS}></w:document>` })],
+    ];
+    for (const [label, buf] of inputs) {
+      await expect(splitDocxParagraphs(buf), label).rejects.toThrow();
+      await expectSameAsParagraphs(buf, label);
+    }
+  });
+
+  // 이 파일의 앞선 테스트들이 makeZip으로 만든 docx 입력 전부를 다시 넣어 본다.
+  // (파일 안 테스트는 순서대로 실행되므로, 이 테스트가 마지막 쪽에 있어야 한다)
+  it("기존 테스트의 docx 입력 전부에서 같다", async () => {
+    const snapshot = recordedDocx.slice();
+    for (const { name, buf } of snapshot) {
+      await expectSameAsParagraphs(buf, name);
+    }
+  });
+});
+
+describe("R-P-42 word/document.xml과 word/styles.xml만 읽음", () => {
+  it("stylesWithEffects.xml의 값은 쓰지 않는다", async () => {
+    const buf = makeStyledDocx(pp("제목", pStyle("H")), stylesXml(style("H", { outline: "1" })), {
+      "word/stylesWithEffects.xml": stylesXml(style("H", { outline: "4" })),
+    });
+    expect(levels(await splitDocxOutline(buf))).toEqual([1]);
+  });
+
+  it("styles.xml이 없고 stylesWithEffects.xml만 있으면 스타일 값은 null", async () => {
+    const buf = makeStyledDocx(pp("제목", pStyle("H")), null, {
+      "word/stylesWithEffects.xml": stylesXml(style("H", { outline: "4" })),
+    });
+    expect(levels(await splitDocxOutline(buf))).toEqual([null]);
+  });
+});
+
+describe("R-P-43 제목 수준 찾는 순서", () => {
+  it("① 문단에 직접 준 outlineLvl", async () => {
+    const buf = makeStyledDocx(pp("가", lvl("3")) + p("나"), stylesXml(style("N", { isDefault: true })));
+    expect(levels(await splitDocxOutline(buf))).toEqual([3, null]);
+  });
+
+  it("② pStyle이 가리키는 스타일의 outlineLvl", async () => {
+    const buf = makeStyledDocx(pp("가", pStyle("H")), stylesXml(style("H", { outline: "1" })));
+    expect(levels(await splitDocxOutline(buf))).toEqual([1]);
+  });
+
+  it("③ basedOn을 두 단계 따라 올라간다", async () => {
+    const styles = stylesXml(
+      style("C", { basedOn: "B" }),
+      style("B", { basedOn: "A" }),
+      style("A", { outline: "2" }),
+    );
+    const buf = makeStyledDocx(pp("가", pStyle("C")), styles);
+    expect(levels(await splitDocxOutline(buf))).toEqual([2]);
+  });
+
+  it("가까운 스타일 값이 부모 스타일 값보다 우선한다", async () => {
+    const styles = stylesXml(style("B", { basedOn: "A", outline: "4" }), style("A", { outline: "0" }));
+    const buf = makeStyledDocx(pp("가", pStyle("B")), styles);
+    expect(levels(await splitDocxOutline(buf))).toEqual([4]);
+  });
+
+  it("④ pStyle이 없으면 기본 문단 스타일(상속 포함)", async () => {
+    const styles = stylesXml(
+      style("Base", { outline: "5" }),
+      style("Normal", { isDefault: true, basedOn: "Base" }),
+    );
+    const buf = makeStyledDocx(p("가"), styles);
+    expect(levels(await splitDocxOutline(buf))).toEqual([5]);
+  });
+
+  it("④ pStyle이 가리키는 스타일이 없으면 기본 문단 스타일", async () => {
+    const styles = stylesXml(style("Normal", { isDefault: true, outline: "6" }));
+    const buf = makeStyledDocx(pp("가", pStyle("없는스타일")), styles);
+    expect(levels(await splitDocxOutline(buf))).toEqual([6]);
+  });
+
+  it("기본 스타일은 w:type=paragraph인 것만 본다", async () => {
+    const styles = stylesXml(
+      style("CharDefault", { type: "character", isDefault: true, outline: "0" }),
+      style("Normal", { isDefault: true }),
+    );
+    const buf = makeStyledDocx(p("가"), styles);
+    expect(levels(await splitDocxOutline(buf))).toEqual([null]);
+  });
+
+  it("pStyle은 문단 스타일만 찾는다 (같은 styleId의 문자 스타일 무시)", async () => {
+    const styles = stylesXml(style("X", { type: "character", outline: "0" }));
+    const buf = makeStyledDocx(pp("가", pStyle("X")), styles);
+    expect(levels(await splitDocxOutline(buf))).toEqual([null]);
+  });
+
+  it("직접 값이 스타일 값보다 우선한다", async () => {
+    const buf = makeStyledDocx(pp("가", pStyle("H") + lvl("3")), stylesXml(style("H", { outline: "1" })));
+    expect(levels(await splitDocxOutline(buf))).toEqual([3]);
+  });
+
+  it("w:pPrChange 안의 변경 전 서식은 보지 않는다", async () => {
+    const pPr =
+      pStyle("Body") +
+      `<w:pPrChange w:id="1" w:author="a"><w:pPr>${pStyle("H")}${lvl("0")}</w:pPr></w:pPrChange>`;
+    const styles = stylesXml(style("Body"), style("H", { outline: "0" }));
+    const buf = makeStyledDocx(pp("가", pPr), styles);
+    expect(levels(await splitDocxOutline(buf))).toEqual([null]);
+  });
+
+  it("스타일의 w:rPr 등 pPr 밖에 있는 outlineLvl은 보지 않는다", async () => {
+    const styles = stylesXml(
+      `<w:style w:type="paragraph" w:styleId="H"><w:name w:val="H"/><w:rPr>${lvl("0")}</w:rPr></w:style>`,
+    );
+    const buf = makeStyledDocx(pp("가", pStyle("H")), styles);
+    expect(levels(await splitDocxOutline(buf))).toEqual([null]);
+  });
+});
+
+describe("R-P-44 값의 의미", () => {
+  it("0과 8은 그대로, 9는 null", async () => {
+    const buf = makeStyledDocx(pp("a", lvl("0")) + pp("b", lvl("8")) + pp("c", lvl("9")), null);
+    expect(levels(await splitDocxOutline(buf))).toEqual([0, 8, null]);
+  });
+
+  it("직접 9를 주면 스타일이 0이어도 본문(null)", async () => {
+    const buf = makeStyledDocx(pp("가", pStyle("H") + lvl("9")), stylesXml(style("H", { outline: "0" })));
+    expect(levels(await splitDocxOutline(buf))).toEqual([null]);
+  });
+
+  it("스타일에서 9를 찾으면 부모로 올라가지 않는다", async () => {
+    const styles = stylesXml(style("B", { basedOn: "A", outline: "9" }), style("A", { outline: "0" }));
+    const buf = makeStyledDocx(pp("가", pStyle("B")), styles);
+    expect(levels(await splitDocxOutline(buf))).toEqual([null]);
+  });
+});
+
+describe("R-P-45 잘못된 값은 없는 것으로 보고 다음 단계로", () => {
+  for (const bad of ["", "10", "-1", "1.5", "a"]) {
+    it(`직접 값 ${bad === "" ? "(val 없음)" : `"${bad}"`} → 스타일 값 1을 쓴다`, async () => {
+      const direct = bad === "" ? "<w:outlineLvl/>" : lvl(bad);
+      const buf = makeStyledDocx(pp("가", pStyle("H") + direct), stylesXml(style("H", { outline: "1" })));
+      expect(levels(await splitDocxOutline(buf))).toEqual([1]);
+    });
+  }
+
+  it('스타일의 잘못된 값("x")도 건너뛰고 부모 값을 쓴다', async () => {
+    const styles = stylesXml(style("B", { basedOn: "A", outline: "x" }), style("A", { outline: "2" }));
+    const buf = makeStyledDocx(pp("가", pStyle("B")), styles);
+    expect(levels(await splitDocxOutline(buf))).toEqual([2]);
+  });
+});
+
+describe("R-P-46 basedOn 순환·끊김", () => {
+  it("값 없는 A→B→A 순환 → 오류 없이 null", async () => {
+    const styles = stylesXml(style("A", { basedOn: "B" }), style("B", { basedOn: "A" }));
+    const buf = makeStyledDocx(pp("가", pStyle("A")), styles);
+    expect(levels(await splitDocxOutline(buf))).toEqual([null]);
+  });
+
+  it("B에 값 1이 있는 A→B→A 순환 → 1", async () => {
+    const styles = stylesXml(style("A", { basedOn: "B" }), style("B", { basedOn: "A", outline: "1" }));
+    const buf = makeStyledDocx(pp("가", pStyle("A")), styles);
+    expect(levels(await splitDocxOutline(buf))).toEqual([1]);
+  });
+
+  it("자기 자신을 basedOn으로 가리켜도 오류 없이 null", async () => {
+    const buf = makeStyledDocx(pp("가", pStyle("A")), stylesXml(style("A", { basedOn: "A" })));
+    expect(levels(await splitDocxOutline(buf))).toEqual([null]);
+  });
+
+  it("없는 스타일을 basedOn으로 가리키면 null", async () => {
+    const buf = makeStyledDocx(pp("가", pStyle("A")), stylesXml(style("A", { basedOn: "없음" })));
+    expect(levels(await splitDocxOutline(buf))).toEqual([null]);
+  });
+});
+
+describe("R-P-47 스타일 이름·styleId로 판단하지 않음", () => {
+  it('이름 "heading 1", styleId "Heading1"이어도 outlineLvl이 없으면 null', async () => {
+    const styles = stylesXml(style("Heading1", { name: "heading 1" }));
+    const buf = makeStyledDocx(pp("가", pStyle("Heading1")), styles);
+    expect(levels(await splitDocxOutline(buf))).toEqual([null]);
+  });
+
+  it('한글 Word처럼 styleId가 "1", 이름이 "본문"이어도 outlineLvl 0이면 0', async () => {
+    const styles = stylesXml(style("1", { name: "본문", outline: "0" }));
+    const buf = makeStyledDocx(pp("가", pStyle("1")), styles);
+    expect(levels(await splitDocxOutline(buf))).toEqual([0]);
+  });
+});
+
+describe("R-P-48 styles.xml 없음·깨짐은 오류가 아님", () => {
+  const body = pp("직접", lvl("2")) + pp("스타일", pStyle("H"));
+
+  it("styles.xml 없음 → 직접 값만", async () => {
+    expect(levels(await splitDocxOutline(makeStyledDocx(body, null)))).toEqual([2, null]);
+  });
+
+  it("깨진 XML → 직접 값만", async () => {
+    const broken = `<w:styles ${W_ATTR}><w:style w:styleId="H"><w:pPr>`;
+    expect(levels(await splitDocxOutline(makeStyledDocx(body, broken)))).toEqual([2, null]);
+  });
+
+  it("XML이 아닌 내용 → 직접 값만", async () => {
+    expect(levels(await splitDocxOutline(makeStyledDocx(body, "스타일 아님")))).toEqual([2, null]);
+  });
+
+  it("루트가 w:styles가 아님 → 직접 값만", async () => {
+    const wrongRoot = `<w:document ${W_ATTR}>${style("H", { outline: "0" })}</w:document>`;
+    expect(levels(await splitDocxOutline(makeStyledDocx(body, wrongRoot)))).toEqual([2, null]);
+  });
+});
+
+describe("R-P-49 표·글상자 안 문단, numPr", () => {
+  it("표 셀·글상자 안 제목 스타일 문단도 값이 있다", async () => {
+    const styles = stylesXml(style("H", { outline: "1" }));
+    const body =
+      tbl(tr(tc(pp("셀 제목", pStyle("H"))))) +
+      "<w:p><w:r><w:t>앞</w:t></w:r>" + textboxRun(pp("상자 제목", pStyle("H"))) + "</w:p>";
+    const result = await splitDocxOutline(makeStyledDocx(body, styles));
+    expect(result.map((x) => [x.text, x.outlineLevel])).toEqual([
+      ["셀 제목", 1],
+      ["앞", null],
+      ["상자 제목", 1],
+    ]);
+  });
+
+  it("번호 매기기(numPr)만 있는 문단은 null", async () => {
+    const numPr = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>';
+    const buf = makeStyledDocx(pp("1. 목록", numPr), stylesXml(style("N", { isDefault: true })));
+    expect(levels(await splitDocxOutline(buf))).toEqual([null]);
+  });
+});
+
+describe("R-P-50 splitTextOutline", () => {
+  it("splitTextParagraphs 결과에 outlineLevel: null만 더한다", () => {
+    const input = "\r\n제1장 심장\r\n\r\n1. 구조\n본문\n\n\n  2. 기능  \n";
+    const base = splitTextParagraphs(input);
+    const outlined = splitTextOutline(input);
+    expect(outlined).toEqual(base.map((x) => ({ ...x, outlineLevel: null })));
+  });
+
+  it("빈 입력은 빈 배열", () => {
+    expect(splitTextOutline(" \n\n ")).toEqual([]);
+  });
+});
+
+describe("R-P-51 같은 입력이면 같은 결과", () => {
+  it("docx: 두 번 호출 결과가 완전히 같다", async () => {
+    const buf = makeStyledDocx(MIXED_BODY, MIXED_STYLES);
+    const first = await splitDocxOutline(buf);
+    const second = await splitDocxOutline(buf);
+    expect(JSON.stringify(second)).toBe(JSON.stringify(first));
+  });
+
+  it("txt: 두 번 호출 결과가 완전히 같다", () => {
+    const input = "가\n\n나";
+    expect(JSON.stringify(splitTextOutline(input))).toBe(JSON.stringify(splitTextOutline(input)));
   });
 });
