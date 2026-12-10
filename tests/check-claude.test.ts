@@ -1,6 +1,7 @@
 // 명세: docs/specs/check-claude.md
 // 판단 품질은 여기서 검사하지 않는다. 프롬프트 조립·검증·근거 검증·재시도·ID/요약 부여만 확인한다.
 // 강의록·정리본은 실제 학습자료가 아닌 [예시] 문장을 쓴다.
+import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { checkSection } from "../lib/checker/checkSection";
 import type {
@@ -9,6 +10,7 @@ import type {
   ClaudeRequest,
   ClaudeResponse,
   ClaudeUsage,
+  ContextBlock,
 } from "../lib/checker/claudeClient";
 import { CheckInputError, ClaudeOutputParseError, ClaudeTimeoutError } from "../lib/checker/errors";
 import {
@@ -18,8 +20,15 @@ import {
   REQUEST_TIMEOUT_MS,
   SECTION_DEADLINE_MS,
 } from "../lib/checker/limits";
-import { buildPrompt, PROMPT_VERSION, SYSTEM_PROMPT } from "../lib/checker/prompt";
-import type { CheckSectionInput, DropReason } from "../lib/checker/types";
+import {
+  buildPrompt,
+  PROMPT_VERSION,
+  promptVersionFor,
+  SYSTEM_PROMPT,
+  VISION_PREAMBLE,
+  VISION_VERSION_SUFFIX,
+} from "../lib/checker/prompt";
+import type { CheckSectionInput, DropReason, LecturePageImage } from "../lib/checker/types";
 import { normalizeForQuote, verifyQuote } from "../lib/checker/verifyQuote";
 import type { LecturePage, NoteParagraph } from "../shared/types";
 
@@ -63,6 +72,14 @@ function makeInput(over: Partial<CheckSectionInput> = {}): CheckSectionInput {
     lecture: { fileName: "예시_강의록.pdf", pages: LECTURE_PAGES },
     ...over,
   };
+}
+
+/** 이미지가 없을 때 cachedContext는 text 블록 하나다 (R-C1-18 ①). 그 text를 꺼낸다 */
+function soleText(blocks: ContextBlock[]): string {
+  expect(blocks).toHaveLength(1);
+  const [b] = blocks;
+  if (b.type !== "text") throw new Error("text 블록이 아님");
+  return b.text;
 }
 
 function withoutOutline(input: CheckSectionInput): CheckSectionInput {
@@ -245,7 +262,7 @@ describe("5.2 프롬프트 조립", () => {
         lecture: { fileName: "다른이름.pdf", pages: LECTURE_PAGES },
       }),
     );
-    expect(b.cachedContext).toBe(a.cachedContext);
+    expect(b.cachedContext).toEqual(a.cachedContext);
     expect(b.userContent).not.toBe(a.userContent);
   });
 
@@ -253,11 +270,11 @@ describe("5.2 프롬프트 조립", () => {
     const a = buildPrompt(makeInput());
     const pages = [...LECTURE_PAGES.slice(0, 2), { page: 15, text: T15 + " 추가" }];
     const b = buildPrompt(makeInput({ lecture: { fileName: "예시_강의록.pdf", pages } }));
-    expect(b.cachedContext).not.toBe(a.cachedContext);
+    expect(b.cachedContext).not.toEqual(a.cachedContext);
   });
 
   it("R-C1-13 강의록은 <lecture> 안에 [page N] 오름차순, 쪽 사이는 빈 줄 하나", () => {
-    const { cachedContext } = buildPrompt(withoutOutline(makeInput()));
+    const cachedContext = soleText(buildPrompt(withoutOutline(makeInput())).cachedContext);
     expect(cachedContext.startsWith("<lecture>")).toBe(true);
     expect(cachedContext.trimEnd().endsWith("</lecture>")).toBe(true);
     expect(cachedContext).toContain(
@@ -269,11 +286,11 @@ describe("5.2 프롬프트 조립", () => {
     const shuffled = [LECTURE_PAGES[2], LECTURE_PAGES[0], LECTURE_PAGES[1]];
     const a = buildPrompt(makeInput());
     const b = buildPrompt(makeInput({ lecture: { fileName: "예시_강의록.pdf", pages: shuffled } }));
-    expect(b.cachedContext).toBe(a.cachedContext);
+    expect(b.cachedContext).toEqual(a.cachedContext);
   });
 
   it("R-C1-14 outline이 있으면 </lecture> 뒤에 <outline> 블록, 입력 순서 유지", () => {
-    const { cachedContext } = buildPrompt(makeInput());
+    const cachedContext = soleText(buildPrompt(makeInput()).cachedContext);
     const lectureEnd = cachedContext.indexOf("</lecture>");
     const outlineStart = cachedContext.indexOf("<outline>");
     expect(lectureEnd).toBeGreaterThan(-1);
@@ -282,12 +299,12 @@ describe("5.2 프롬프트 조립", () => {
     expect(cachedContext).toContain("</outline>");
 
     const reversed = buildPrompt(makeInput({ outline: [OUTLINE[1], OUTLINE[0]] }));
-    expect(reversed.cachedContext).toContain("[s02] 혈압 조절\n[s01] 심장 생리");
+    expect(soleText(reversed.cachedContext)).toContain("[s02] 혈압 조절\n[s01] 심장 생리");
   });
 
   it("R-C1-14 outline이 없거나 비었으면 <outline> 블록이 없다", () => {
-    expect(buildPrompt(withoutOutline(makeInput())).cachedContext).not.toContain("<outline>");
-    expect(buildPrompt(makeInput({ outline: [] })).cachedContext).not.toContain("<outline>");
+    expect(soleText(buildPrompt(withoutOutline(makeInput())).cachedContext)).not.toContain("<outline>");
+    expect(soleText(buildPrompt(makeInput({ outline: [] })).cachedContext)).not.toContain("<outline>");
   });
 
   it("R-C1-15 userContent 형식: <section id>, 제목 줄, 빈 줄, [pNNN] 문단, </section>", () => {
@@ -312,6 +329,208 @@ describe("5.2 프롬프트 조립", () => {
   it("R-C1-17 PROMPT_VERSION은 비어 있지 않은 문자열이다", () => {
     expect(typeof PROMPT_VERSION).toBe("string");
     expect(PROMPT_VERSION.length).toBeGreaterThan(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 비전 입력 1-a: 쪽 이미지 (R-C1-06, 18, 19, 62, 66)
+// ---------------------------------------------------------------------------
+
+/** JPEG 시작 바이트(FF D8 FF)로 시작하는 가짜 base64. 표식 IMG-DATA를 포함한다 */
+const IMG12: LecturePageImage = { page: 12, mediaType: "image/jpeg", data: "/9j/IMG-DATA-12" };
+const IMG13: LecturePageImage = { page: 13, mediaType: "image/jpeg", data: "/9j/IMG-DATA-13" };
+const IMG15: LecturePageImage = { page: 15, mediaType: "image/jpeg", data: "/9j/IMG-DATA-15" };
+
+function withImages(images: LecturePageImage[], base: CheckSectionInput = makeInput()): CheckSectionInput {
+  return { ...base, lecture: { ...base.lecture, images } };
+}
+
+/** v.5에서 makeInput()으로 만든 cachedContext (이미지 없음) */
+const V5_CONTEXT =
+  `<lecture>\n[page 12]\n${T12}\n\n[page 13]\n${T13}\n\n[page 15]\n${T15}\n</lecture>` +
+  "\n\n<outline>\n[s01] 심장 생리\n[s02] 혈압 조절\n</outline>";
+const OUTLINE_TAIL = "\n</lecture>\n\n<outline>\n[s01] 심장 생리\n[s02] 혈압 조절\n</outline>";
+const PRE = () => VISION_PREAMBLE + "\n\n";
+
+const text = (t: string): ContextBlock => ({ type: "text", text: t });
+const image = (img: LecturePageImage): ContextBlock => ({ type: "image", mediaType: "image/jpeg", data: img.data });
+
+function joinedText(blocks: ContextBlock[]): string {
+  return blocks.map((b) => (b.type === "text" ? b.text : "")).join("");
+}
+
+/** R-C1-18 ④: 처음·끝이 text, 빈 text 없음, text 연속 없음 */
+function expectWellFormed(blocks: ContextBlock[]): void {
+  expect(blocks[0].type).toBe("text");
+  expect(blocks[blocks.length - 1].type).toBe("text");
+  blocks.forEach((b, i) => {
+    if (b.type === "text") expect(b.text.length, `빈 text 블록 ${i}`).toBeGreaterThan(0);
+    if (i > 0) expect(b.type === "text" && blocks[i - 1].type === "text", `연속 text ${i}`).toBe(false);
+  });
+}
+
+describe("비전 입력: 입력 검사 (R-C1-06)", () => {
+  it("R-C1-06 쪽 집합에 없는 page의 이미지 → CheckInputError, 호출 0회", async () => {
+    const client = new FakeClient([reply([])]);
+    const input = withImages([{ ...IMG12, page: 14 }]);
+    await expect(checkSection(input, client)).rejects.toBeInstanceOf(CheckInputError);
+    expect(client.calls).toHaveLength(0);
+  });
+
+  it("R-C1-06 같은 page 이미지가 두 번 → CheckInputError, 호출 0회", async () => {
+    const client = new FakeClient([reply([])]);
+    const input = withImages([IMG12, { ...IMG12, data: "/9j/IMG-DATA-12b" }]);
+    await expect(checkSection(input, client)).rejects.toBeInstanceOf(CheckInputError);
+    expect(client.calls).toHaveLength(0);
+  });
+
+  it("R-C1-06 images: []는 이미지 없는 입력과 같은 요청", () => {
+    expect(buildPrompt(withImages([]))).toEqual(buildPrompt(makeInput()));
+  });
+});
+
+describe("비전 입력: v.5 유지 (R-C1-18 ①, R-C1-19)", () => {
+  it("R-C1-19 PROMPT_VERSION은 v.5 그대로", () => {
+    expect(PROMPT_VERSION).toBe("check-claude/2026-12-10.5");
+  });
+
+  it("R-C1-19 SYSTEM_PROMPT는 비전 작업 전과 한 글자도 같다(해시 고정), 이미지 설명이 없다", () => {
+    expect(createHash("sha256").update(SYSTEM_PROMPT).digest("hex")).toBe(
+      "8c074f01fee7a5aa10b11f2169505894d42d6448604363558e90e68ba89c4335",
+    );
+    expect(SYSTEM_PROMPT).not.toContain("이미지");
+  });
+
+  it("R-C1-18 ① 이미지가 없으면 cachedContext는 v.5 문자열 하나뿐, VISION_PREAMBLE 없음", () => {
+    const { cachedContext } = buildPrompt(makeInput());
+    expect(cachedContext).toEqual([text(V5_CONTEXT)]);
+    expect(V5_CONTEXT).not.toContain(VISION_PREAMBLE);
+  });
+
+  it("R-C1-19 VISION_PREAMBLE은 비어 있지 않고 <lecture>·[page를 포함하지 않는다", () => {
+    expect(VISION_PREAMBLE.trim().length).toBeGreaterThan(0);
+    expect(VISION_PREAMBLE).not.toContain("<lecture>");
+    expect(VISION_PREAMBLE).not.toContain("[page");
+  });
+
+  it("R-C1-62 promptVersionFor: 0 → PROMPT_VERSION, 1 이상 → +vision", () => {
+    expect(VISION_VERSION_SUFFIX).toBe("+vision");
+    expect(promptVersionFor(0)).toBe(PROMPT_VERSION);
+    expect(promptVersionFor(2)).toBe(`${PROMPT_VERSION}+vision`);
+  });
+});
+
+describe("비전 입력: 블록 배치 (R-C1-18)", () => {
+  it("R-C1-18 ② 가운데 쪽(13)에 이미지 → [PRE+…13쪽 text, image13, 15쪽…outline]", () => {
+    const { cachedContext } = buildPrompt(withImages([IMG13]));
+    expect(cachedContext).toEqual([
+      text(`${PRE()}<lecture>\n[page 12]\n${T12}\n\n[page 13]\n${T13}`),
+      image(IMG13),
+      text(`\n\n[page 15]\n${T15}${OUTLINE_TAIL}`),
+    ]);
+  });
+
+  it("R-C1-18 ② 마지막 쪽(15)에 이미지 → 뒤 text 블록이 \\n</lecture>로 시작, outline은 맨 뒤 블록", () => {
+    const { cachedContext } = buildPrompt(withImages([IMG15]));
+    expect(cachedContext).toEqual([
+      text(`${PRE()}<lecture>\n[page 12]\n${T12}\n\n[page 13]\n${T13}\n\n[page 15]\n${T15}`),
+      image(IMG15),
+      text(OUTLINE_TAIL),
+    ]);
+  });
+
+  it("R-C1-18 ② outline이 없고 마지막 쪽에 이미지 → 마지막 블록은 \\n</lecture>", () => {
+    const { cachedContext } = buildPrompt(withImages([IMG15], withoutOutline(makeInput())));
+    expect(cachedContext[cachedContext.length - 1]).toEqual(text("\n</lecture>"));
+  });
+
+  it("R-C1-18 ② 첫 쪽(12)과 마지막 쪽(15) → [text, image12, text, image15, text]", () => {
+    const { cachedContext } = buildPrompt(withImages([IMG12, IMG15]));
+    expect(cachedContext).toEqual([
+      text(`${PRE()}<lecture>\n[page 12]\n${T12}`),
+      image(IMG12),
+      text(`\n\n[page 13]\n${T13}\n\n[page 15]\n${T15}`),
+      image(IMG15),
+      text(OUTLINE_TAIL),
+    ]);
+  });
+
+  it("R-C1-18 ③ text 블록을 이으면 VISION_PREAMBLE + 빈 줄 + v.5 문자열", () => {
+    for (const imgs of [[IMG13], [IMG15], [IMG12, IMG15], [IMG12, IMG13, IMG15]]) {
+      expect(joinedText(buildPrompt(withImages(imgs)).cachedContext)).toBe(PRE() + V5_CONTEXT);
+    }
+  });
+
+  it("R-C1-18 ④ 처음·끝이 text, 빈 text·연속 text 없음", () => {
+    for (const imgs of [[IMG12], [IMG13], [IMG15], [IMG12, IMG13, IMG15]]) {
+      expectWellFormed(buildPrompt(withImages(imgs)).cachedContext);
+      expectWellFormed(buildPrompt(withImages(imgs, withoutOutline(makeInput()))).cachedContext);
+    }
+  });
+
+  it("R-C1-18 ⑤ images 순서를 섞어도 같고, image 블록은 page 오름차순", () => {
+    const a = buildPrompt(withImages([IMG12, IMG13, IMG15])).cachedContext;
+    const b = buildPrompt(withImages([IMG15, IMG12, IMG13])).cachedContext;
+    expect(b).toEqual(a);
+    const pages = a.filter((x) => x.type === "image").map((x) => (x.type === "image" ? x.data : ""));
+    expect(pages).toEqual([IMG12.data, IMG13.data, IMG15.data]);
+  });
+
+  it("R-C1-18 ⑥ image 블록의 data는 입력 문자열 그대로", () => {
+    const blocks = buildPrompt(withImages([IMG13])).cachedContext;
+    const img = blocks.find((b) => b.type === "image");
+    expect(img && img.type === "image" ? img.data : null).toBe(IMG13.data);
+    expect(img && img.type === "image" ? img.mediaType : null).toBe("image/jpeg");
+  });
+
+  it("R-C1-18 VISION_PREAMBLE 머리는 이미지 쪽·개수와 상관없이 같다 (캐시)", () => {
+    for (const imgs of [[IMG12], [IMG15], [IMG12, IMG13, IMG15]]) {
+      const first = buildPrompt(withImages(imgs)).cachedContext[0];
+      expect(first.type === "text" && first.text.startsWith(`${PRE()}<lecture>\n[page 12]\n`)).toBe(true);
+    }
+  });
+
+  it("R-C1-12 이미지가 있어도 cachedContext는 강의록·이미지·outline 외의 입력과 무관", () => {
+    const a = buildPrompt(withImages([IMG13]));
+    const b = buildPrompt(
+      withImages([IMG13], makeInput({ checkId: "c-other", section: { id: "s02", title: "혈압 조절" } })),
+    );
+    expect(b.cachedContext).toEqual(a.cachedContext);
+  });
+
+  it("R-C1-20 이미지가 있어도 가짜 클라이언트가 받은 요청 = buildPrompt(input)", async () => {
+    const input = withImages([IMG12, IMG15]);
+    const { client } = await run([item()], input);
+    expect(client.calls[0]).toEqual(buildPrompt(input));
+  });
+});
+
+describe("비전 입력: 기록 (R-C1-62, 63, 66)", () => {
+  it("R-C1-62·66 이미지 2장 → promptVersion +vision, images 2", async () => {
+    const { log } = await run([item()], withImages([IMG12, IMG15]));
+    expect(log.promptVersion).toBe(`${PROMPT_VERSION}+vision`);
+    expect(log.images).toBe(2);
+  });
+
+  it("R-C1-62·66 이미지 없음 → PROMPT_VERSION, images 0", async () => {
+    const { log } = await run([item()]);
+    expect(log.promptVersion).toBe(PROMPT_VERSION);
+    expect(log.images).toBe(0);
+  });
+
+  it("R-C1-62·66 이미지가 있어도 호출하지 않으면(빈 문단) PROMPT_VERSION, images 0", async () => {
+    const base = makeInput({
+      note: { fileName: "예시.docx", format: "docx", paragraphs: [{ id: "p001", text: "  " }] },
+    });
+    const { log } = await checkSection(withImages([IMG12], base), new FakeClient([]));
+    expect(log.attempts).toBe(0);
+    expect(log.promptVersion).toBe(PROMPT_VERSION);
+    expect(log.images).toBe(0);
+  });
+
+  it("R-C1-63 이미지가 있어도 log에 이미지 data가 없다", async () => {
+    const { log } = await run([item()], withImages([IMG12, IMG13]));
+    expect(JSON.stringify(log)).not.toContain("IMG-DATA");
   });
 });
 

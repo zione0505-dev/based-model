@@ -1,7 +1,8 @@
 // 명세: docs/specs/check-route.md 5.2 (parseCheckRequest, R-RT-20~23)
 // 순수 함수 테스트. 네트워크·API를 쓰지 않는다. 강의록·정리본은 실제 학습자료가 아닌 [예시] 문장을 쓴다.
-import { describe, expect, it } from "vitest";
-import { CheckInputError } from "../lib/checker/errors";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CheckInputError, CheckPayloadTooLargeError } from "../lib/checker/errors";
+import { MAX_IMAGE_BYTES, MAX_IMAGES, MAX_IMAGES_BASE64_TOTAL } from "../lib/checker/limits";
 import { parseCheckRequest } from "../lib/checker/request";
 
 const CHECK_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -178,5 +179,171 @@ describe("R-RT-23 오류 메시지", () => {
     for (const marker of ["NOTE-TEXT", "LECTURE-TEXT", "FILENAME-", "[예시]"]) {
       expect(msg).not.toContain(marker);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 비전 입력 1-a: lecture.images (R-RT-24~27)
+// ---------------------------------------------------------------------------
+
+/** 디코딩 크기가 n바이트이고 FF D8 FF로 시작하는 base64 */
+function jpegBase64(n: number): string {
+  const bytes = Buffer.alloc(n, 0x41);
+  bytes[0] = 0xff;
+  bytes[1] = 0xd8;
+  bytes[2] = 0xff;
+  return bytes.toString("base64");
+}
+
+const SMALL = jpegBase64(30); // "/9j/QUFB…", 길이 40
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]).toString("base64"); // "iVBOR…"
+
+function withImages(images: unknown, pages?: unknown[]): Record<string, unknown> {
+  return mutated((b) => {
+    if (pages) b.lecture.pages = pages;
+    b.lecture.images = images;
+  });
+}
+
+const img = (page: unknown, data: unknown = SMALL, mediaType: unknown = "image/jpeg") => ({ page, mediaType, data });
+
+describe("R-RT-24~27 limits.ts 값", () => {
+  it("MAX_IMAGES 40, MAX_IMAGE_BYTES 300,000, MAX_IMAGES_BASE64_TOTAL 3,500,000", () => {
+    expect(MAX_IMAGES).toBe(40);
+    expect(MAX_IMAGE_BYTES).toBe(300_000);
+    expect(MAX_IMAGES_BASE64_TOTAL).toBe(3_500_000);
+  });
+});
+
+describe("R-RT-24 이미지 형식 (400)", () => {
+  it("정상 이미지 두 장은 통과한다", () => {
+    expect(SMALL.startsWith("/9j/")).toBe(true);
+    expect(() => parseCheckRequest(withImages([img(1), img(2)]))).not.toThrow();
+  });
+
+  const pages41 = Array.from({ length: 41 }, (_, i) => ({ page: i + 1, text: "LECTURE-TEXT [예시]" }));
+  const pages40 = pages41.slice(0, 40);
+
+  it("40장은 통과한다", () => {
+    expect(() => parseCheckRequest(withImages(pages40.map((p) => img(p.page)), pages40))).not.toThrow();
+  });
+
+  it.each<[string, () => Record<string, unknown>]>([
+    ["① images가 객체", () => withImages({ 0: img(1) })],
+    ["① images가 문자열", () => withImages(SMALL)],
+    ["② 41장", () => withImages(pages41.map((p) => img(p.page)), pages41)],
+    ["③ 항목이 문자열", () => withImages([SMALL])],
+    ["③ 항목이 null", () => withImages([null])],
+    ["④ page 1.5", () => withImages([img(1.5)])],
+    ["④ page \"1\"", () => withImages([img("1")])],
+    ["④ page가 pages에 없음", () => withImages([img(3)])],
+    ["④ page 없음", () => withImages([{ mediaType: "image/jpeg", data: SMALL }])],
+    ["⑤ page 중복", () => withImages([img(1), img(1)])],
+    ["⑥ mediaType image/png", () => withImages([img(1, SMALL, "image/png")])],
+    ["⑥ mediaType 없음", () => withImages([{ page: 1, data: SMALL }])],
+    ["⑦ data 빈 문자열", () => withImages([img(1, "")])],
+    ["⑦ data 숫자", () => withImages([img(1, 3)])],
+    ["⑦ data: 접두사", () => withImages([img(1, `data:image/jpeg;base64,${SMALL}`)])],
+    ["⑦ 줄바꿈 포함", () => withImages([img(1, `${SMALL.slice(0, 20)}\n${SMALL.slice(20)}`)])],
+    ["⑦ 공백 포함", () => withImages([img(1, `${SMALL.slice(0, 20)} ${SMALL.slice(20)}`)])],
+    ["⑦ 길이가 4의 배수 아님", () => withImages([img(1, SMALL.slice(0, -1))])],
+    ["⑦ URL-safe 문자 -", () => withImages([img(1, `/9j-${SMALL.slice(4)}`)])],
+    ["⑦ URL-safe 문자 _", () => withImages([img(1, `/9j_${SMALL.slice(4)}`)])],
+    ["⑧ PNG 바이트", () => withImages([img(1, PNG)])],
+  ])("%s → CheckInputError", (_name, make) => {
+    const err = errorOf(() => parseCheckRequest(make()));
+    expect(err).toBeInstanceOf(CheckInputError);
+  });
+});
+
+describe("R-RT-25 이미지 크기 (413)", () => {
+  it("디코딩 300,000바이트는 통과, 300,001바이트는 CheckPayloadTooLargeError", () => {
+    expect(() => parseCheckRequest(withImages([img(1, jpegBase64(300_000))]))).not.toThrow();
+    const err = errorOf(() => parseCheckRequest(withImages([img(1, jpegBase64(300_001))])));
+    expect(err).toBeInstanceOf(CheckPayloadTooLargeError);
+    expect((err as CheckPayloadTooLargeError).code).toBe("CHECK_PAYLOAD_TOO_LARGE");
+  });
+
+  it("CheckPayloadTooLargeError는 CheckInputError가 아니다", () => {
+    const err = errorOf(() => parseCheckRequest(withImages([img(1, jpegBase64(300_001))])));
+    expect(err).not.toBeInstanceOf(CheckInputError);
+  });
+
+  // 합계: 한 장 250,000바이트(base64 333,336자)씩. 10장 = 3,333,360자 통과, 11장 = 3,666,696자 초과
+  const pages = Array.from({ length: 11 }, (_, i) => ({ page: i + 1, text: "LECTURE-TEXT [예시]" }));
+  const big = jpegBase64(250_000);
+
+  it("합계 3,500,000자 이하는 통과", () => {
+    const ten = pages.slice(0, 10);
+    expect(ten.length * big.length).toBeLessThanOrEqual(3_500_000);
+    expect(() => parseCheckRequest(withImages(ten.map((p) => img(p.page, big)), ten))).not.toThrow();
+  });
+
+  it("합계 정확히 3,500,000자는 통과, 3,500,004자는 CheckPayloadTooLargeError", () => {
+    // 3,500,000 = 333,336 × 10 + 166,640. 마지막 장은 base64 166,640자(디코딩 124,980바이트)
+    const ten = pages.slice(0, 10).map((p) => img(p.page, big));
+    const exact = [...ten, img(11, jpegBase64(124_980))];
+    const total = (exact as { data: string }[]).reduce((n, x) => n + x.data.length, 0);
+    expect(total).toBe(3_500_000);
+    expect(() => parseCheckRequest(withImages(exact, pages))).not.toThrow();
+    const over = [...ten, img(11, jpegBase64(124_983))];
+    expect((over as { data: string }[]).reduce((n, x) => n + x.data.length, 0)).toBe(3_500_004);
+    expect(errorOf(() => parseCheckRequest(withImages(over, pages)))).toBeInstanceOf(CheckPayloadTooLargeError);
+  });
+
+  it("형식도 틀리고 크기도 넘으면 CheckInputError (형식 검사가 먼저)", () => {
+    const err = errorOf(() =>
+      parseCheckRequest(withImages([img(1, jpegBase64(300_001)), img(2, SMALL, "image/png")])),
+    );
+    expect(err).toBeInstanceOf(CheckInputError);
+  });
+});
+
+describe("R-RT-26 이미지 반환값", () => {
+  it("images 키가 없으면 반환값에도 없다", () => {
+    const out = parseCheckRequest(valid());
+    expect("images" in out.lecture).toBe(false);
+  });
+
+  it("여분 키를 버리고, 순서와 data 문자열을 그대로 옮긴 새 배열", () => {
+    const a = jpegBase64(31);
+    const b = jpegBase64(32);
+    const input = withImages([{ ...img(2, a), extra: 1 }, img(1, b)]);
+    const out = parseCheckRequest(input);
+    expect(out.lecture.images).toStrictEqual([img(2, a), img(1, b)]);
+    expect(out.lecture.images?.[0].data).toBe(a);
+    expect(out.lecture.images).not.toBe((input.lecture as { images: unknown }).images);
+  });
+
+  it("images: []는 통과하고 []로 옮긴다", () => {
+    expect(parseCheckRequest(withImages([])).lecture.images).toStrictEqual([]);
+  });
+});
+
+describe("R-RT-27 이미지 오류 메시지", () => {
+  it("형식·크기 오류 메시지에 data 내용이 없다", () => {
+    const marker = "IMGMARKER";
+    const bad = `/9j/${marker}AA`; // 길이 4의 배수 아님 → 형식 오류
+    const e1 = errorOf(() => parseCheckRequest(withImages([img(1, bad)]))) as Error;
+    expect(e1).toBeInstanceOf(CheckInputError);
+    expect(e1.message).not.toContain(marker);
+    const data = jpegBase64(300_001);
+    const e2 = errorOf(() => parseCheckRequest(withImages([img(1, data)]))) as Error;
+    expect(e2).toBeInstanceOf(CheckPayloadTooLargeError);
+    expect(e2.message).not.toContain(data.slice(0, 40));
+    expect(e2.message).not.toContain("300001");
+    expect(e2.message).not.toContain("300,001");
+  });
+});
+
+describe("R-RT-12 parseCheckRequest는 스위치를 읽지 않는다", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each([undefined, "false"])("CHECK_VISION_ENABLED가 %j여도 정상 이미지를 통과시킨다", (value) => {
+    vi.stubEnv("CHECK_VISION_ENABLED", value);
+    const out = parseCheckRequest(withImages([img(1)]));
+    expect(out.lecture.images).toStrictEqual([img(1)]);
   });
 });

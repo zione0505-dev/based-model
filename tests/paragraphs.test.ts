@@ -2,10 +2,12 @@
 // 테스트용 docx는 실제 학습자료를 쓰지 않고 아래 헬퍼로 직접 만든다.
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { strToU8, zipSync } from "fflate";
+import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
+import { DOMParser, XMLSerializer, type Document, type Element, type Node as XmlNode } from "@xmldom/xmldom";
 import { describe, expect, it } from "vitest";
 import {
   splitDocxOutline,
+  splitDocxParagraphElements,
   splitDocxParagraphs,
   splitTextOutline,
   splitTextParagraphs,
@@ -732,7 +734,7 @@ describe("R-P-40 제목 수준 export", () => {
     const fromText: OutlinedParagraph[] = splitTextOutline("가");
 
     for (const para of [...fromDocx, ...fromText]) {
-      expect(Object.keys(para).sort()).toEqual(["id", "isEmpty", "outlineLevel", "text"]);
+      expect(Object.keys(para).sort()).toEqual(["id", "inTable", "isEmpty", "outlineLevel", "text"]);
     }
   });
 
@@ -1000,11 +1002,11 @@ describe("R-P-49 표·글상자 안 문단, numPr", () => {
 });
 
 describe("R-P-50 splitTextOutline", () => {
-  it("splitTextParagraphs 결과에 outlineLevel: null만 더한다", () => {
+  it("splitTextParagraphs 결과에 outlineLevel: null과 inTable: false만 더한다", () => {
     const input = "\r\n제1장 심장\r\n\r\n1. 구조\n본문\n\n\n  2. 기능  \n";
     const base = splitTextParagraphs(input);
     const outlined = splitTextOutline(input);
-    expect(outlined).toEqual(base.map((x) => ({ ...x, outlineLevel: null })));
+    expect(outlined).toEqual(base.map((x) => ({ ...x, outlineLevel: null, inTable: false })));
   });
 
   it("빈 입력은 빈 배열", () => {
@@ -1023,5 +1025,217 @@ describe("R-P-51 같은 입력이면 같은 결과", () => {
   it("txt: 두 번 호출 결과가 완전히 같다", () => {
     const input = "가\n\n나";
     expect(JSON.stringify(splitTextOutline(input))).toBe(JSON.stringify(splitTextOutline(input)));
+  });
+});
+
+describe("R-P-52 inTable: 조상에 표 셀(w:tc)이 있는지", () => {
+  const inTableOf = (ps: OutlinedParagraph[]): [string, boolean][] => ps.map((x) => [x.text, x.inTable]);
+
+  it("혼합 문서: 표 셀·중첩 표 셀(빈 문단 포함)·옆 셀만 true", async () => {
+    const outlined = await splitDocxOutline(makeStyledDocx(MIXED_BODY, MIXED_STYLES));
+    expect(outlined.filter((x) => x.inTable).map((x) => x.text)).toEqual(["셀 제목", "중첩 셀", "", "옆 셀"]);
+    const byText = (t: string) => outlined.find((x) => x.text === t);
+    for (const t of ["문서 제목", "1장 심장", "컨트롤 안", "글상자 앞글상자 뒤", "글상자 제목", "글상자 본문", "본문 안 글상자", "안쪽 제목", "2장 혈관"]) {
+      expect(byText(t)?.inTable, t).toBe(false);
+    }
+  });
+
+  it("표 셀 안 글상자 문단·콘텐츠 컨트롤 문단과 글상자를 품은 셀 문단은 true", async () => {
+    const body =
+      tbl(
+        tr(
+          tc(
+            "<w:p><w:r><w:t>상자 품은 셀</w:t></w:r>" + textboxRun(p("셀 속 상자")) + "</w:p>",
+            "<w:sdt><w:sdtPr/><w:sdtContent>" + p("셀 속 컨트롤") + "</w:sdtContent></w:sdt>",
+          ),
+        ),
+      ) + p("표 뒤");
+    expect(inTableOf(await splitDocxOutline(makeDocx(body)))).toEqual([
+      ["상자 품은 셀", true],
+      ["셀 속 상자", true],
+      ["셀 속 컨트롤", true],
+      ["표 뒤", false],
+    ]);
+  });
+
+  it("글상자 안 표의 셀 문단은 true, 그 글상자를 품은 표 밖 문단은 false", async () => {
+    const body =
+      "<w:p><w:r><w:t>상자 품은 문단</w:t></w:r>" + textboxRun(tbl(tr(tc(p("상자 속 표 셀"))))) + "</w:p>" + p("뒤");
+    expect(inTableOf(await splitDocxOutline(makeDocx(body)))).toEqual([
+      ["상자 품은 문단", false],
+      ["상자 속 표 셀", true],
+      ["뒤", false],
+    ]);
+  });
+
+  it("mc:Fallback 안의 표 문단은 세지 않는다 (R-P-18)", async () => {
+    const body =
+      '<w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps">' +
+      "<w:drawing><wp:anchor><a:graphic><a:graphicData><wps:wsp><wps:txbx><w:txbxContent>" +
+      p("선택") +
+      "</w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>" +
+      "</mc:Choice><mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent>" +
+      tbl(tr(tc(p("대체 셀")))) +
+      "</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>";
+    expect(inTableOf(await splitDocxOutline(makeDocx(body)))).toEqual([
+      ["", false],
+      ["선택", false],
+    ]);
+  });
+
+  it("표 셀 안 제목 스타일 문단은 outlineLevel과 inTable: true를 함께 가진다", async () => {
+    const styles = stylesXml(style("H", { outline: "1" }));
+    const result = await splitDocxOutline(makeStyledDocx(tbl(tr(tc(pp("셀 제목", pStyle("H"))))), styles));
+    expect(result.map((x) => [x.text, x.outlineLevel, x.inTable])).toEqual([["셀 제목", 1, true]]);
+  });
+
+  it("splitDocxParagraphs 결과에는 inTable이 생기지 않는다", async () => {
+    const result = await splitDocxParagraphs(makeDocx(tbl(tr(tc(p("셀"))))));
+    expect(Object.keys(result[0]).sort()).toEqual(["id", "isEmpty", "text"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4.6 문단과 XML 요소 함께 돌려주기 (splitDocxParagraphElements)
+// ---------------------------------------------------------------------------
+
+const W_MAIN = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const W_STRICT = "http://purl.oclc.org/ooxml/wordprocessingml/main";
+const MC_URI = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+
+/** docx에서 document.xml을 꺼내 @xmldom/xmldom으로 파싱 (lib/export가 하는 것과 같은 방식) */
+function docOf(buf: ArrayBuffer): Document {
+  const files = unzipSync(new Uint8Array(buf), { filter: (f) => f.name === "word/document.xml" });
+  return new DOMParser().parseFromString(strFromU8(files["word/document.xml"]), "text/xml") as unknown as Document;
+}
+
+/** 명세 R-P-62의 기준 목록: w:body 안 w:p를 문서 순서로, mc:Fallback 안은 뺌 (구현과 따로 만든 것) */
+function expectedParagraphNodes(doc: Document): XmlNode[] {
+  const isWNs = (n: XmlNode) => n.namespaceURI === W_MAIN || n.namespaceURI === W_STRICT;
+  let body: XmlNode | null = null;
+  for (let c = doc.documentElement?.firstChild ?? null; c; c = c.nextSibling) {
+    if (c.nodeType === 1 && c.localName === "body" && isWNs(c)) body = c;
+  }
+  const out: XmlNode[] = [];
+  const walk = (n: XmlNode) => {
+    for (let c = n.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType !== 1) continue;
+      if (c.localName === "Fallback" && c.namespaceURI === MC_URI) continue;
+      if (c.localName === "p" && isWNs(c)) out.push(c);
+      walk(c);
+    }
+  };
+  if (body) walk(body);
+  return out;
+}
+
+const serialize = (doc: Document): string => new XMLSerializer().serializeToString(doc as unknown as XmlNode);
+
+describe("R-P-60 splitDocxParagraphElements export", () => {
+  it("동기 함수이고 원소 키는 element·id·isEmpty·text", () => {
+    expect(typeof splitDocxParagraphElements).toBe("function");
+    const result = splitDocxParagraphElements(docOf(makeDocx(p("가") + p(""))));
+    expect(result).not.toBeInstanceOf(Promise);
+    expect(Array.isArray(result)).toBe(true);
+    for (const x of result) expect(Object.keys(x).sort()).toEqual(["element", "id", "isEmpty", "text"]);
+  });
+});
+
+describe("R-P-61 splitDocxParagraphs와 id·text·isEmpty가 같음", () => {
+  it("혼합 문서(R-P-41)", async () => {
+    const buf = makeStyledDocx(MIXED_BODY, MIXED_STYLES);
+    expect(strip(splitDocxParagraphElements(docOf(buf)))).toEqual(await splitDocxParagraphs(buf));
+  });
+
+  it("Strict 네임스페이스 문서", async () => {
+    const xml =
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      `<w:document xmlns:w="${W_STRICT}"><w:body>` +
+      "<w:p><w:r><w:t>엄격</w:t></w:r></w:p><w:p/>" +
+      "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>셀</w:t></w:r></w:p></w:tc></w:tr></w:tbl>" +
+      "</w:body></w:document>";
+    const buf = makeZip({ "[Content_Types].xml": CONTENT_TYPES, "word/document.xml": xml });
+    const base = await splitDocxParagraphs(buf);
+    expect(texts(base)).toEqual(["엄격", "", "셀"]);
+    expect(strip(splitDocxParagraphElements(docOf(buf)))).toEqual(base);
+  });
+
+  // 이 파일의 앞선 테스트들이 만든 docx 입력 중 splitDocxParagraphs가 성공하는 것 전부
+  it("기존 테스트의 docx 입력 전부에서 같다", async () => {
+    const snapshot = recordedDocx.slice();
+    let checked = 0;
+    for (const { name, buf } of snapshot) {
+      let base: Paragraph[];
+      try {
+        base = await splitDocxParagraphs(buf);
+      } catch {
+        continue; // 오류 입력은 R-P-64에서 따로 본다
+      }
+      expect(strip(splitDocxParagraphElements(docOf(buf))), name).toEqual(base);
+      checked++;
+    }
+    expect(checked).toBeGreaterThan(20);
+  });
+});
+
+describe("R-P-62 element는 받은 doc 안의 실제 w:p 노드", () => {
+  it("ownerDocument가 같고, 따로 모은 w:p 목록과 같은 노드다", () => {
+    const doc = docOf(makeStyledDocx(MIXED_BODY, MIXED_STYLES));
+    const result = splitDocxParagraphElements(doc);
+    const expected = expectedParagraphNodes(doc);
+    expect(result.length).toBe(expected.length);
+    result.forEach((x, i) => {
+      expect(x.element.ownerDocument).toBe(doc);
+      expect(x.element.localName).toBe("p");
+      expect(x.element).toBe(expected[i]);
+    });
+  });
+
+  it("글상자를 품은 바깥 문단이 글상자 안 문단보다 앞이고, 안쪽 element는 바깥 element 안에 있다", () => {
+    const doc = docOf(makeDocx("<w:p><w:r><w:t>바깥</w:t></w:r>" + textboxRun(p("안쪽")) + "</w:p>"));
+    const [outer, inner] = splitDocxParagraphElements(doc);
+    expect([outer.text, inner.text]).toEqual(["바깥", "안쪽"]);
+    let n: XmlNode | null = inner.element.parentNode;
+    while (n && n !== outer.element) n = n.parentNode;
+    expect(n).toBe(outer.element);
+  });
+});
+
+describe("R-P-63 doc을 바꾸지 않음", () => {
+  it("호출 전후 직렬화 결과가 같다", () => {
+    const doc = docOf(makeStyledDocx(MIXED_BODY, MIXED_STYLES));
+    const before = serialize(doc);
+    splitDocxParagraphElements(doc);
+    expect(serialize(doc)).toBe(before);
+  });
+
+  it("받은 element에 글자 없는 메모 표시를 넣은 뒤 다시 불러도 id·text·isEmpty가 같다", () => {
+    const doc = docOf(makeStyledDocx(MIXED_BODY, MIXED_STYLES));
+    const first = splitDocxParagraphElements(doc);
+    for (const x of first) {
+      const start = doc.createElementNS(W_MAIN, "w:commentRangeStart");
+      start.setAttributeNS(W_MAIN, "w:id", "0");
+      const run = doc.createElementNS(W_MAIN, "w:r");
+      const ref = doc.createElementNS(W_MAIN, "w:commentReference");
+      ref.setAttributeNS(W_MAIN, "w:id", "0");
+      run.appendChild(ref);
+      (x.element as Element).insertBefore(start, x.element.firstChild);
+      (x.element as Element).appendChild(run);
+    }
+    expect(strip(splitDocxParagraphElements(doc))).toEqual(strip(first));
+  });
+});
+
+describe("R-P-64 루트·w:body 오류", () => {
+  const parse = (xml: string): Document => new DOMParser().parseFromString(xml, "text/xml") as unknown as Document;
+
+  it("루트가 w:document가 아니면 document.xml이 든 메시지로 실패", () => {
+    expect(() => splitDocxParagraphElements(parse(`<w:styles xmlns:w="${W_MAIN}"/>`))).toThrow(/document\.xml/);
+  });
+
+  it("w:body가 없으면 document.xml이 든 메시지로 실패", () => {
+    expect(() => splitDocxParagraphElements(parse(`<w:document xmlns:w="${W_MAIN}"></w:document>`))).toThrow(
+      /document\.xml/,
+    );
   });
 });

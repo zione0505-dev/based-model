@@ -15,23 +15,28 @@ import {
 // 헬퍼
 // ---------------------------------------------------------------------------
 
-/** 문자열이면 본문(outlineLevel null), [text, level]이면 제목 수준을 준 문단 */
-type Item = string | [string, number | null];
+/** 문자열이면 본문(outlineLevel null), [text, level]이면 제목 수준을 준 문단, T(text)면 Word 표 셀 안 문단 */
+type Item = string | [string, number | null] | { text: string; inTable: true };
 
 /** 제목 문단 (기본 수준 0) */
 const H = (text: string, level = 0): Item => [text, level];
+
+/** Word 표 셀 안 본문 문단 (inTable: true) */
+const T = (text: string): Item => ({ text, inTable: true });
 
 const rep = (ch: string, n: number): string => ch.repeat(n);
 const pad2 = (n: number): string => String(n).padStart(2, "0");
 
 function paras(...items: Item[]): OutlinedParagraph[] {
   return items.map((it, i) => {
-    const [text, level] = typeof it === "string" ? [it, null] : it;
+    const [text, level, inTable] =
+      typeof it === "string" ? [it, null, false] : Array.isArray(it) ? [it[0], it[1], false] : [it.text, null, true];
     return {
       id: "p" + String(i + 1).padStart(3, "0"),
       text,
       isEmpty: /^\s*$/.test(text),
       outlineLevel: level,
+      inTable,
     };
   });
 }
@@ -412,6 +417,41 @@ describe("R-S-24 번호 순서로 제목 고르기", () => {
     const r = run(paras("1. A", "본문", "3. C", "본문", "2. B", "본문"));
     expect(titles(r)).toEqual(["1. A", "2. B"]);
     expect(members(r)).toEqual([range(1, 4), range(5, 6)]);
+  });
+});
+
+describe("R-S-39 Word 표 셀 안 후보", () => {
+  it("표 밖에 후보가 있으면 표 안 후보는 빠진다 (표 안 문단은 머리말로 첫 목차에)", () => {
+    const r = run(
+      paras(T("1. 표 제목"), T("설명"), T("2. 표 제목"), T("설명"), "1. 심장", "본문", "2. 혈압", "본문"),
+    );
+    expect(titles(r)).toEqual(["1. 심장", "2. 혈압"]);
+    expect(members(r)).toEqual([range(1, 6), range(7, 8)]);
+  });
+
+  it("모든 후보가 표 안이면 표 안 후보로 나눈다", () => {
+    const r = run(paras(T("1. 심장"), T("본문"), T("2. 혈압"), T("본문")));
+    expect(titles(r)).toEqual(["1. 심장", "2. 혈압"]);
+    expect(members(r)).toEqual([range(1, 2), range(3, 4)]);
+  });
+
+  it("모든 후보가 표 안이고 8,000자를 넘어도 분량 나누기가 아니라 표 안 후보로 나눈다", () => {
+    const r = run(paras(T("1. 심장"), T(rep("가", 4500)), T("2. 혈압"), T(rep("가", 4500))));
+    expect(titles(r)).toEqual(["1. 심장", "2. 혈압"]);
+    expect(members(r)).toEqual([range(1, 2), range(3, 4)]);
+  });
+
+  it("표 밖 후보가 다른 군(가. 1개)뿐이면 기준 군이 없으므로 표 안 후보까지 넣어 나눈다", () => {
+    const r = run(paras(T("1. 표 제목"), T("설명"), T("2. 표 제목"), T("설명"), "가. 서론", "본문"));
+    expect(titles(r)).toEqual(["1. 표 제목", "2. 표 제목"]);
+    expect(members(r)).toEqual([range(1, 2), range(3, 6)]);
+  });
+
+  it("R-S-41: 긴 목차 안에 표 안 후보만 있으면 그 목차 안에서는 표 안 후보로 나눈다", () => {
+    const r = run(
+      paras("Ⅰ. 심장", rep("가", 300), T("1. 구조"), T(rep("가", 4000)), T("2. 기능"), T(rep("가", 4000)), "Ⅱ. 혈압", "본문"),
+    );
+    expect(titles(r)).toEqual(["Ⅰ. 심장", "Ⅰ. 심장 > 1. 구조", "Ⅰ. 심장 > 2. 기능", "Ⅱ. 혈압"]);
   });
 });
 
@@ -859,6 +899,19 @@ describe("연동", () => {
     const r = run(ps);
     expect(titles(r)).toEqual(["심장", "혈압"]);
     expect(members(r)).toEqual([range(1, 4), range(5, 6)]);
+  });
+
+  it("docx 표 셀의 1.·2. + 표 밖 1.·2. → splitDocxOutline → 표 밖 것으로 나눔 (R-S-39)", async () => {
+    const styles = styleDef("Normal", undefined, true);
+    const body =
+      "<w:tbl><w:tblPr/><w:tblGrid/><w:tr><w:tc><w:tcPr/>" +
+      sp("1. 표 제목") + sp("설명") + sp("2. 표 제목") + sp("설명") +
+      "</w:tc></w:tr></w:tbl>" +
+      sp("1. 심장") + sp("본문") + sp("2. 혈압") + sp("본문");
+    const ps = await splitDocxOutline(makeDocx(body, styles));
+    const r = run(ps);
+    expect(titles(r)).toEqual(["1. 심장", "2. 혈압"]);
+    expect(members(r)).toEqual([range(1, 6), range(7, 8)]);
   });
 
   it("txt → splitTextOutline → splitSections", () => {

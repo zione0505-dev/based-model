@@ -1,7 +1,8 @@
-// 명세: docs/specs/eval-testsets.md 3·4절 (4.7~4.10절 포함)
+// 명세: docs/specs/eval-testsets.md 3·4절 (4.7~4.10절, 4.12절 R-E-106 포함)
 // 가짜 정답·키워드·지적만 쓴다. 실제 테스트 세트 파일과 API는 쓰지 않는다.
 import { describe, expect, it } from "vitest";
 import {
+  answerTallies,
   categoryFlips,
   estimateCost,
   EvalInputError,
@@ -753,5 +754,40 @@ describe("summarizeRuns (R-E-80~82)", () => {
     ];
     expect(summarizeRuns(runs.map((r) => r.totals.conceptFound))).toEqual({ min: 0, max: 2, mean: 1, n: 3 });
     expect(summarizeRuns(runs.map((r) => r.totals.categoryAgreement))).toEqual({ min: 1, max: 1, mean: 1, n: 2 });
+  });
+});
+
+describe("answerTallies (R-E-106)", () => {
+  const runs = () => [
+    score([iss({ concept: "알파", sourcePage: 10 })]), // k1 찾음
+    score([iss({ concept: "알파", sourcePage: 10 }), iss({ concept: "Gamma", sourcePage: 2 })]), // k1 찾음, k3 개념 맞음
+    score([iss({ concept: "alpha", sourcePage: 50 }), iss({ concept: "베타 결합", sourcePage: 20 })]), // k1 개념 맞음, k2 찾음
+  ];
+
+  it("정답마다 실행 수, 찾음 횟수, 개념 맞음 횟수 (정답 순서는 첫 실행의 answers 순서)", () => {
+    expect(answerTallies(runs())).toEqual([
+      { id: "k1", runs: 3, found: 2, conceptFound: 3 },
+      { id: "k2", runs: 3, found: 1, conceptFound: 1 },
+      { id: "k3", runs: 3, found: 0, conceptFound: 1 },
+    ]);
+  });
+
+  it("실행 1번이어도 센다", () => {
+    expect(answerTallies([score([])])).toEqual([
+      { id: "k1", runs: 1, found: 0, conceptFound: 0 },
+      { id: "k2", runs: 1, found: 0, conceptFound: 0 },
+      { id: "k3", runs: 1, found: 0, conceptFound: 0 },
+    ]);
+  });
+
+  it("빈 입력 → []", () => {
+    expect(answerTallies([])).toEqual([]);
+  });
+
+  it("인자를 바꾸지 않는다", () => {
+    const rs = runs();
+    const before = structuredClone(rs);
+    answerTallies(Object.freeze(rs));
+    expect(rs).toEqual(before);
   });
 });

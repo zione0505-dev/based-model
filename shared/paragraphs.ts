@@ -3,12 +3,12 @@
 // 브라우저와 Node 양쪽에서 돌아가야 하므로 fflate와 @xmldom/xmldom만 쓴다. (R-P-05)
 
 import { strFromU8, unzipSync } from "fflate";
-import { DOMParser, type Node as XmlNode } from "@xmldom/xmldom";
+import { DOMParser, type Document as XmlDocument, type Element as XmlElement, type Node as XmlNode } from "@xmldom/xmldom";
 
 export type Paragraph = { id: string; text: string; isEmpty: boolean };
 
-/** 제목 수준을 더한 문단 (4.5절). 0 = 제목 1, 본문은 null */
-export type OutlinedParagraph = Paragraph & { outlineLevel: number | null };
+/** 제목 수준을 더한 문단 (4.5절). 0 = 제목 1, 본문은 null. inTable은 Word 표 셀 안 문단 (R-P-52) */
+export type OutlinedParagraph = Paragraph & { outlineLevel: number | null; inTable: boolean };
 
 const DOCUMENT_PATH = "word/document.xml";
 const STYLES_PATH = "word/styles.xml";
@@ -92,7 +92,11 @@ function findBody(xml: string): XmlNode {
     const reason = e instanceof Error ? e.message : String(e);
     throw new Error(`document.xml을 XML로 읽을 수 없습니다 (${reason}).`);
   }
+  return bodyOf(root);
+}
 
+/** 루트 w:document의 w:body. 없으면 R-P-22 오류 */
+function bodyOf(root: XmlNode | null): XmlNode {
   if (root && isW(root, "document")) {
     for (let c = root.firstChild; c; c = c.nextSibling) {
       if (isW(c, "body")) return c;
@@ -102,14 +106,21 @@ function findBody(xml: string): XmlNode {
   throw new Error("document.xml에 w:document/w:body가 없습니다.");
 }
 
-type Collected = { parts: string[]; el: XmlNode };
+type Collected = { parts: string[]; el: XmlNode; inTable: boolean };
 
 /**
  * 문서 순서(깊이 우선 전위)로 w:p를 모은다.
  * - 문단 객체는 들어가는 시점에 배열에 넣으므로 바깥 문단이 중첩 문단보다 먼저 번호를 받는다. (R-P-11, R-P-14)
  * - 텍스트는 가장 가까운 바깥 w:p에만 쌓는다. (R-P-14)
+ * - inTable: 조상에 w:tc가 있는지 (R-P-52). 번호와 텍스트에는 영향을 주지 않는다.
  */
-function collect(node: XmlNode, current: Collected | null, inMoveFrom: boolean, out: Collected[]): void {
+function collect(
+  node: XmlNode,
+  current: Collected | null,
+  inMoveFrom: boolean,
+  inTable: boolean,
+  out: Collected[],
+): void {
   for (let child = node.firstChild; child; child = child.nextSibling) {
     if (child.nodeType !== ELEMENT_NODE) continue;
 
@@ -117,9 +128,9 @@ function collect(node: XmlNode, current: Collected | null, inMoveFrom: boolean, 
     if (isMc(child, "Fallback")) continue;
 
     if (isW(child, "p")) {
-      const para: Collected = { parts: [], el: child };
+      const para: Collected = { parts: [], el: child, inTable };
       out.push(para);
-      collect(child, para, inMoveFrom, out);
+      collect(child, para, inMoveFrom, inTable, out);
       continue;
     }
 
@@ -142,14 +153,14 @@ function collect(node: XmlNode, current: Collected | null, inMoveFrom: boolean, 
     }
 
     // R-P-16: w:delText, w:instrText 등은 w:t가 아니므로 위에서 텍스트로 쓰이지 않는다.
-    collect(child, current, inMoveFrom || isW(child, "moveFrom"), out);
+    collect(child, current, inMoveFrom || isW(child, "moveFrom"), inTable || isW(child, "tc"), out);
   }
 }
 
 function collectDocx(buf: ArrayBuffer): Collected[] {
   const body = findBody(readDocumentXml(buf));
   const collected: Collected[] = [];
-  collect(body, null, false, collected);
+  collect(body, null, false, false, collected);
   return collected;
 }
 
@@ -160,6 +171,23 @@ function toParagraph(c: Collected, i: number): Paragraph {
 
 export async function splitDocxParagraphs(buf: ArrayBuffer): Promise<Paragraph[]> {
   return collectDocx(buf).map(toParagraph);
+}
+
+// ---------------------------------------------------------------------------
+// docx 문단과 XML 요소 (4.6절, Word 메모 출력용)
+// ---------------------------------------------------------------------------
+
+/** 문단과 그 문단의 w:p 요소. element는 받은 Document 안의 실제 노드 (R-P-62) */
+export type DocxParagraphElement = Paragraph & { element: XmlElement };
+
+/**
+ * 이미 파싱된 document.xml에서 splitDocxParagraphs와 같은 순서·ID로 문단과 w:p 요소를 돌려준다. (R-P-60~64)
+ * 문단 규칙은 collect 하나만 쓴다. doc은 바꾸지 않는다.
+ */
+export function splitDocxParagraphElements(doc: XmlDocument): DocxParagraphElement[] {
+  const collected: Collected[] = [];
+  collect(bodyOf(doc.documentElement), null, false, false, collected);
+  return collected.map((c, i) => ({ ...toParagraph(c, i), element: c.el as XmlElement }));
 }
 
 // ---------------------------------------------------------------------------
@@ -277,7 +305,11 @@ export async function splitDocxOutline(buf: ArrayBuffer): Promise<OutlinedParagr
   // 문단 목록과 오류는 splitDocxParagraphs와 같은 경로로 만든다. (R-P-41)
   const collected = collectDocx(buf);
   const styles = readStyles(buf);
-  return collected.map((c, i) => ({ ...toParagraph(c, i), outlineLevel: outlineLevelOf(c.el, styles) }));
+  return collected.map((c, i) => ({
+    ...toParagraph(c, i),
+    outlineLevel: outlineLevelOf(c.el, styles),
+    inTable: c.inTable, // R-P-52
+  }));
 }
 
 // ---------------------------------------------------------------------------
@@ -310,6 +342,6 @@ export function splitTextParagraphs(text: string): Paragraph[] {
 }
 
 export function splitTextOutline(text: string): OutlinedParagraph[] {
-  // R-P-50
-  return splitTextParagraphs(text).map((p) => ({ ...p, outlineLevel: null }));
+  // R-P-50: txt/PDF는 표 구조를 알 수 없다
+  return splitTextParagraphs(text).map((p) => ({ ...p, outlineLevel: null, inTable: false }));
 }

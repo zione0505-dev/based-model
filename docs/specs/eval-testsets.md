@@ -11,7 +11,7 @@
 - `scripts/eval/score.ts`: 채점(정답과 결과 대조), 실행 간 category 변동, 비용 계산. **순수 함수**만 둔다. 파일·네트워크를 쓰지 않으며 단위 테스트 대상이다.
 - `scripts/eval-testsets.ts`: 파일 읽기, 엔진 실행, 출력, 기록. 실제 API를 부르므로 단위 테스트하지 않는다.
 
-`lib/checker/`, `shared/`, UI, DB 코드는 바꾸지 않는다.
+평가 작업으로 `lib/checker/`, `shared/`, UI, DB 코드는 바꾸지 않는다. 비전 입력(4.12절)의 렌더러는 `docs/specs/render-pages.md`, 엔진 변경은 `check-claude.md`·`claude-client.md`가 정한다.
 
 ## 2. 테스트 세트 파일
 
@@ -122,6 +122,10 @@ export function estimateCost(entries: readonly CostEntry[]): number | null;
 export function timeCheck(seconds: number, pageCount: number): TimeCheck;
 /** 4.10절. null은 빼고 계산, 남는 값이 없으면 null (R-E-80~82) */
 export function summarizeRuns(values: readonly (number | null)[]): RunStat | null;
+
+/** 4.12절 R-E-106. 정답별 여러 실행의 찾음·개념 맞음 횟수. 정답 순서는 첫 실행의 answers 순서 */
+export type AnswerTally = { id: string; runs: number; found: number; conceptFound: number };
+export function answerTallies(runs: readonly RunScore[]): AnswerTally[];
 ```
 
 ### 2.2 공개 인터페이스 (`scripts/eval/run.ts`)
@@ -304,13 +308,47 @@ export function abortLine(reason: EvalAbortReason): string;
 | R-E-93 | Ubiquitous | `evalAbortReason(e)`는 `e`가 `ClaudeUnavailableError`이면 그 `reason`, `ClaudeConfigError`이면 `"config"`, 그 밖(`ClaudeRefusalError`, `ClaudeTimeoutError`, `CheckInputError`, 일반 `Error`, 오류가 아닌 값)이면 `null`을 돌려준다. |
 | R-E-94 | Ubiquitous | `EvalAbortError`의 `message`는 `reason`만으로 만든 고정 문장이다. 원래 오류의 메시지를 넣지 않는다. |
 
+### 4.12 비전 입력 (`--vision on|off`)
+
+`docs/plans/vision.md` 5절 1-a. 그림 위주 쪽을 이미지로 함께 보냈을 때의 효과를 이미지 끔과 비교한다.
+
+| ID | 유형 | 요구사항 |
+|---|---|---|
+| R-E-100 | Where | `--vision on`이면 세트마다 한 번, 5.2절 2단계(텍스트 추출) 뒤에 같은 PDF 바이트로 `createNodeRasterizer`를 만들고 `renderPageImages(lecture.pages, rasterize)`(기본 예산 3,000,000)로 이미지를 만든다. 기준(80자 미만, 최대 40쪽, 1024px·q0.7부터 줄이는 순서)은 렌더러 명세 그대로다. 다 쓰면 `close()`한다. |
+| R-E-101 | Ubiquitous | 한 세트에서 만든 `images` 배열은 그 세트의 모든 실행·모든 단원 입력의 `lecture.images`에 **같은 값**으로 넣는다. 실행 사이에 다시 렌더링하지 않는다(캐시 접두사가 바이트 단위로 같아야 한다). |
+| R-E-102 | Where | `--vision off`(기본)이면 렌더링하지 않고, 단원 입력에 `images` 키를 넣지 않는다(지금과 같은 입력). |
+| R-E-103 | If-Then | `--vision on`인데 렌더링이 실패하면(`RenderError`, 그리기 함수 오류) 그 세트를 오류로 끝낸다. 이미지 끔으로 바꿔 계속하지 않는다. |
+| R-E-104 | Where | `--vision on`이면 세트마다 콘솔에 한 줄을 출력한다(`--dry-run` 포함): 고른 쪽 수, 보낸 쪽 수, 뺀 쪽 수(`oversize`·`budget`별), 최종 단계(긴 변 px·품질), base64 합계(KB), 이미지 토큰 추정 합계, 렌더링 시간(초). 렌더링 시간은 텍스트 추출처럼 `시간(s)`(R-E-72)에 넣지 않는다. |
+| R-E-105 | Ubiquitous | `docs/plans/eval.md`에 `이미지 쪽`, `이미지 토큰` 칸을 `강의록 쪽` 칸 바로 뒤에 더한다. 이미지 끔이면 `이미지 쪽` 칸은 `끔`, `이미지 토큰` 칸은 `–`이다. 켬이면 보낸 쪽 수와 `estimatedTokens`(추정, 단원 한 번에 보내는 양)를 쓴다. `요약` 행은 실행마다 값이 같으므로 그 값 하나를 쓴다(다르면 `최소–최대`). 칸 순서가 바뀌므로 `MD_COLUMNS`, `mdRow`, `mdSummaryRow`, `mdFlipRow`를 함께 고치고, 표 머리가 달라지므로 기존 규칙대로 새 표를 시작한다(5.3절). |
+| R-E-106 | Where | `--runs` ≥ 2이면 세트별로 정답마다 `k2 찾음 2/3 · 개념 맞음 3/3` 형식의 줄을 콘솔과 자세한 보고서에 출력한다(`answerTallies`). 정답 id만 쓰고 개념 이름은 `uploads/eval/` 보고서에만 쓴다. `eval.md`에는 넣지 않는다. |
+| R-E-107 | Ubiquitous | `uploads/eval/` 보고서에 렌더링 통계(R-E-104 값, 보낸 쪽·뺀 쪽 번호)와 단원별 `log.images`를 남긴다. 이미지 `data`와 렌더링한 이미지 파일은 저장하지 않는다. |
+| R-E-108 | Ubiquitous | 비용은 지금처럼 API usage로 계산한다(R-E-50~52). 이미지 토큰은 usage의 입력·캐시 토큰에 이미 들어 있으므로 `이미지 토큰` 칸을 비용에 다시 더하지 않는다. |
+| R-E-109 | Ubiquitous | `eval.md`의 `PROMPT_VERSION` 칸(실행·`요약`·`변동` 행)과 보고서에는 단원 로그의 `log.promptVersion`을 쓴다. 이미지를 보낸 실행은 `check-claude/2026-12-10.5+vision`, 이미지 끔이거나 `--vision on`이어도 고른 쪽이 0개면 `check-claude/2026-12-10.5`다. 한 실행 안에서 값이 여러 개면 `,`로 잇는다(모델 칸과 같은 규칙). 로그가 없으면(모든 단원 실패) `promptVersionFor(images.length)`를 쓴다. |
+
+`answerTallies`(R-E-106): 정답 id마다 `runs` = 실행 수, `found` = 그 정답이 찾음(R-E-20)인 실행 수, `conceptFound` = 개념 맞음(R-E-60)인 실행 수. 실행이 0개면 `[]`. 인자를 바꾸지 않는다.
+
+### 4.13 판정 (사람이 한다)
+
+스크립트는 판정하지 않는다. 이미지 끔(`check-claude/2026-12-10.5`)과 켬(`check-claude/2026-12-10.5+vision`)을 **같은 모델**로 세트마다 `--runs 3` 이상 돌린 `eval.md` 행과 보고서로 아래 표(`docs/plans/vision.md` 5절 7번 그대로)를 확인한다. 비전 입력은 이미지가 없는 요청을 바꾸지 않으므로(`check-claude.md` R-C1-19) 이미지 끔은 기존 v.5 Sonnet 5.5 기록을 비교 기준으로 쓴다. 이미지 끔을 다시 돌릴지는 평가 단계에서 정한다.
+
+| 항목 | 기준 |
+|---|---|
+| 효과 | 목표 정답 3개(set1 k2, set2 k3, set2 k4) 중 2개 이상에서, 3회 중 "찾음 또는 개념 맞음" 횟수가 이미지 끔보다 1회 이상 늘어남 |
+| 회귀 없음 | 세트별 개념 맞음 평균이 이미지 끔보다 줄지 않음 |
+| 부작용 한도 | 버려짐 평균 +1개 이하, 틀린 후보 평균 +30% 이하(세트별) |
+| 비용·시간 | 검사 1회 비용 +$0.10 이하(세트별 평균), 시간 120초 이내(모든 실행) |
+
+- "찾음 또는 개념 맞음" 횟수는 R-E-60에 따라 개념 맞음이 찾음을 포함하므로 `answerTallies`의 `conceptFound`로 센다.
+- 네 항목을 모두 만족하면 1-b로 간다. 하나라도 어기면 결과를 보고 다시 정한다.
+
 ## 5. 실행 스크립트 (`scripts/eval-testsets.ts`)
 
 ### 5.1 명령
 
 ```
-npm run eval -- [--set set1|set2|all] [--runs N]
+npm run eval -- [--set set1|set2|all] [--runs N] [--vision on|off] [--dry-run]
 ```
+- `--vision` 기본값은 `off`다. `on`·`off` 밖의 값이면 사용법을 출력하고 종료 코드 2로 끝낸다(4.12절).
 - `package.json`에 `"eval": "tsx --env-file=.env.local scripts/eval-testsets.ts"` 한 줄만 추가한다. 스크립트는 `.env.local`을 직접 열지 않는다.
 - `--set` 기본값은 `all`(= `uploads/testsets` 아래 `set1`, `set2`), `--runs` 기본값은 1이다. N은 1 이상의 정수다. 잘못된 값이면 사용법을 출력하고 종료 코드 2로 끝낸다.
 - 모델은 `ANTHROPIC_MODEL` 환경변수로 정한다(엔진의 `createAnthropicClaudeClient`가 읽음).
@@ -343,9 +381,10 @@ npm run eval -- [--set set1|set2|all] [--runs N]
 
 `docs/plans/eval.md` (커밋됨): **숫자만** 누적한다. 파일이 없으면 제목과 표 머리를 만들고, 있으면 표 끝에 행을 더한다. 개념 이름, 키워드, 인용문, 정리본·강의록 문장은 넣지 않는다.
 
-| 날짜 | 모델 | PROMPT_VERSION | 세트 | 실행 | 찾음 | 개념 맞음 | 중요도 일치 | 틀린 후보 | 틀린 후보(필수/보충/선택) | 찾음 후보 | 쪽 불일치 | 중복 | 버려짐 | 실패 단원 | 단원 | 강의록 쪽 | 시간(s) | 기준 초과 | 입력 | 출력 | 캐시 쓰기 | 캐시 읽기 | 비용($, 대략) |
+| 날짜 | 모델 | PROMPT_VERSION | 세트 | 실행 | 찾음 | 개념 맞음 | 중요도 일치 | 틀린 후보 | 틀린 후보(필수/보충/선택) | 찾음 후보 | 쪽 불일치 | 중복 | 버려짐 | 실패 단원 | 단원 | 강의록 쪽 | 이미지 쪽 | 이미지 토큰 | 시간(s) | 기준 초과 | 입력 | 출력 | 캐시 쓰기 | 캐시 읽기 | 비용($, 대략) |
 
 - 세트 칸에는 `set1`·`set2`만 쓴다.
+- `이미지 쪽`·`이미지 토큰` 칸은 R-E-105를 따른다. 파일 첫머리 설명(`MD_COLUMN_NOTES`)에 "이미지 쪽 = 함께 보낸 쪽 이미지 수(끔이면 `끔`), 이미지 토큰 = 단원 한 번에 보내는 이미지 토큰 추정(ceil(w/28)×ceil(h/28) 합)"을 더한다.
 - `틀린 후보(필수/보충/선택)` 칸은 `2/1/0`처럼 쓴다. `기준 초과` 칸은 초과면 `⚠`, 아니면 빈칸이다.
 - `--runs` ≥ 2이면 같은 세트의 실행 행들 아래에 `요약` 행(실행 칸 `요약`, 수치 칸마다 `최소–최대 (평균)`, 평균은 소수 첫째 자리, 비율은 %, 비용은 소수 셋째 자리, 기준 초과 칸은 `초과 수/실행 수`, 값이 없으면 `–`)을 더하고, 그 아래에 `변동` 행 하나를 더한다(정답 단위·그 밖·전체 비율).
 - 모델 칸에는 실제 응답 모델(`log.model`)을 쓰고, 여러 개면 `,`로 잇는다.
@@ -375,6 +414,10 @@ npm run eval -- [--set set1|set2|all] [--runs N]
 - 처리 시간 기준(120초 이내·정각·초과, 쪽수와 무관)
 - 반복 실행 요약(최소·최대·평균·n, `null` 제외, 빈 입력·모두 `null` → `null`, 인자 불변)
 
+- 정답별 횟수 `answerTallies`(R-E-106): 3실행에서 찾음·개념 맞음 횟수, 정답 순서, 빈 입력 → `[]`, 인자 불변
+
+`--vision`의 렌더링·입력 조립(R-E-100~105, 107)은 실제 PDF가 필요하므로 단위 테스트하지 않는다. `npm run eval -- --dry-run --vision on` 출력으로 사람이 확인한다. 렌더러 로직은 `tests/render-pages.test.ts`(render-pages.md 6절)가 확인한다.
+
 ### 6.1 실행 흐름 테스트 (`tests/eval-run.test.ts`)
 
 가짜 `check` 함수를 `runAllSections`에 넣는다. 실제 API, 테스트 세트 파일, `eval.md`는 쓰지 않는다.
@@ -395,3 +438,5 @@ npm run eval -- [--set set1|set2|all] [--runs N]
 | 2026-12-10 | 지표 추가: 개념 맞음(4.7), category별 틀린 지적 후보(4.8), 처리 시간 기준 120초(4.9), 반복 실행 요약(4.10). R-E-31 불변식, 5.3절 출력·`eval.md` 열 추가, 승인 |
 | 2026-12-10 | 5.3절 `요약` 행 평균 규칙에 "비용은 소수 셋째 자리" 추가 (다른 비용 칸과 자릿수를 맞춤) |
 | 2026-12-10 | 4.11절 추가(R-E-90~94): 크레딧·인증(`ClaudeUnavailableError`)·설정(`ClaudeConfigError`) 오류면 재시도 없이 전체 중단, 그 실행과 그 세트의 요약·변동은 기록하지 않음, 콘솔은 원인 한 줄. 5.2절 7단계 수정. 단원 실행을 `scripts/eval/run.ts`로 옮겨 2.2절 인터페이스·6.1절 테스트 추가. 승인 |
+| 2026-12-10 | 4.12절 비전 입력 추가(R-E-100~109): `--vision on\|off`(기본 off), 세트마다 한 번 Node 렌더링해 모든 실행·단원에 같은 이미지 재사용, `eval.md`에 `이미지 쪽`·`이미지 토큰` 칸(`강의록 쪽` 뒤), 정답별 횟수 `answerTallies`. 4.13절 판정 기준(`vision.md` 표 그대로, 사람이 판정). 1절 범위 문장 수정. 승인 |
+| 2026-12-10 | 승인 시 수정: 비전 입력이 이미지 없는 요청을 바꾸지 않으므로 4.13절 비교 기준을 기존 v.5 기록으로 바꿈. `PROMPT_VERSION` 칸은 `log.promptVersion`(이미지가 있으면 `+vision`)으로 씀(R-E-109). 승인 |

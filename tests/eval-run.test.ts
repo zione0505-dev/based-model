@@ -46,6 +46,7 @@ function fakeLog(): CheckLog {
     extraFieldsIgnored: 0,
     model: "fake-model",
     usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+    images: 0,
   };
 }
 

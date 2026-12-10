@@ -10,6 +10,15 @@ export class CheckInputError extends Error {
   }
 }
 
+/** 이미지 크기 한도를 넘은 경우. route에서 413 payload_too_large. CheckInputError를 상속하지 않는다 (check-route.md R-RT-25·36) */
+export class CheckPayloadTooLargeError extends Error {
+  readonly code = "CHECK_PAYLOAD_TOO_LARGE" as const;
+  constructor(message: string) {
+    super(message);
+    this.name = "CheckPayloadTooLargeError";
+  }
+}
+
 /** 모델 응답을 JSON으로 읽지 못한 경우. 예산이 부족해 재시도하지 못했으면 attempts = 1 (R-C1-23) */
 export class ClaudeOutputParseError extends Error {
   readonly code = "CLAUDE_OUTPUT_INVALID" as const;

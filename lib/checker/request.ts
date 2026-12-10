@@ -1,8 +1,10 @@
-// POST /api/check 요청 형식 검사. 명세: docs/specs/check-route.md 5.2 (R-RT-20~23)
+// POST /api/check 요청 형식 검사. 명세: docs/specs/check-route.md 5.2 (R-RT-20~27)
 // 순수 함수. Next에 의존하지 않는다. 문자열은 다듬지 않고 그대로 옮긴다(프롬프트 캐싱).
 // 오류 메시지에는 필드 이름만 넣고 입력 텍스트·파일 이름은 넣지 않는다 (R-RT-23).
 import type { CheckRequest, LecturePage, NoteFormat, NoteParagraph } from "../../shared/types";
-import { CheckInputError } from "./errors";
+import { CheckInputError, CheckPayloadTooLargeError } from "./errors";
+import { MAX_IMAGE_BYTES, MAX_IMAGES, MAX_IMAGES_BASE64_TOTAL } from "./limits";
+import type { CheckSectionInput, LecturePageImage } from "./types";
 
 const NOTE_FORMATS: readonly NoteFormat[] = ["docx", "pdf", "txt"];
 
@@ -42,8 +44,63 @@ function idTitle(v: unknown, field: string): { id: string; title: string } {
   return { id: nonEmptyStr(o.id, `${field}.id`), title: str(o.title, `${field}.title`) };
 }
 
-/** 계약 형식이 아니면 CheckInputError를 throw한다. 반환값은 계약 필드만 담은 새 객체다 (R-RT-21) */
-export function parseCheckRequest(body: unknown): CheckRequest {
+/** R-RT-24 ⑦: 표준 base64(패딩 포함, 접두사·공백·줄바꿈 없음) */
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+
+/** base64 문자열의 디코딩 크기 */
+function decodedBytes(data: string): number {
+  const pad = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  return (data.length / 4) * 3 - pad;
+}
+
+/** R-RT-24 ⑧: 디코딩한 첫 두 바이트가 FF D8 (첫 4글자만 디코딩) */
+function startsWithJpegSoi(data: string): boolean {
+  const head = Buffer.from(data.slice(0, 4), "base64");
+  return head.length >= 2 && head[0] === 0xff && head[1] === 0xd8;
+}
+
+/**
+ * R-RT-24~27: lecture.images. 형식(400)을 모두 본 뒤 크기(413)를 본다.
+ * 메시지에는 필드 이름만 넣는다 (R-RT-27).
+ */
+function parseImages(v: unknown, pageNumbers: ReadonlySet<number>): LecturePageImage[] {
+  const list = arr(v, "lecture.images"); // ①
+  if (list.length > MAX_IMAGES) fail("lecture.images(개수)"); // ②
+  const seen = new Set<number>();
+  const images = list.map((item, i): LecturePageImage => {
+    const field = `lecture.images[${i}]`;
+    const o = obj(item, field); // ③
+    const page = o.page;
+    if (typeof page !== "number" || !Number.isInteger(page) || !pageNumbers.has(page)) fail(`${field}.page`); // ④
+    if (seen.has(page)) fail(`${field}.page(중복)`); // ⑤
+    seen.add(page);
+    if (o.mediaType !== "image/jpeg") fail(`${field}.mediaType`); // ⑥
+    const data = o.data;
+    if (typeof data !== "string" || data === "" || data.length % 4 !== 0 || !BASE64.test(data)) {
+      fail(`${field}.data`); // ⑦
+    }
+    if (!startsWithJpegSoi(data)) fail(`${field}.data(JPEG 아님)`); // ⑧
+    return { page, mediaType: "image/jpeg", data };
+  });
+
+  // R-RT-25: 형식을 모두 통과한 뒤 크기
+  let total = 0;
+  images.forEach((img, i) => {
+    if (decodedBytes(img.data) > MAX_IMAGE_BYTES) {
+      throw new CheckPayloadTooLargeError(`lecture.images[${i}].data 크기가 한도를 넘습니다.`);
+    }
+    total += img.data.length;
+  });
+  if (total > MAX_IMAGES_BASE64_TOTAL) throw new CheckPayloadTooLargeError("lecture.images 합계 크기가 한도를 넘습니다.");
+  return images;
+}
+
+/**
+ * 계약 형식이 아니면 CheckInputError, 이미지 크기 한도를 넘으면 CheckPayloadTooLargeError를 throw한다.
+ * 반환값은 계약 필드(+ 1-a 내부 확장 lecture.images)만 담은 새 객체다 (R-RT-21, 26).
+ * 반환 타입은 CheckSectionInput이며, route 검사를 거쳤으므로 outline은 항상 있다.
+ */
+export function parseCheckRequest(body: unknown): CheckSectionInput & Pick<CheckRequest, "outline"> {
   const b = obj(body, "body");
 
   // ① checkId
@@ -78,11 +135,15 @@ export function parseCheckRequest(body: unknown): CheckRequest {
     return { page: o.page, text: str(o.text, `lecture.pages[${i}].text`) };
   });
 
+  // R-RT-24~26: images 키가 없으면 반환값에도 넣지 않는다
+  const lecture: CheckSectionInput["lecture"] = { fileName: lectureFileName, pages };
+  if ("images" in l) lecture.images = parseImages(l.images, new Set(pages.map((p) => p.page)));
+
   return {
     checkId,
     section,
     outline,
     note: { fileName, format, paragraphs },
-    lecture: { fileName: lectureFileName, pages },
+    lecture,
   };
 }
