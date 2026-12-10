@@ -8,7 +8,7 @@ import {
   REQUEST_TIMEOUT_MS,
   SECTION_DEADLINE_MS,
 } from "./limits";
-import { buildPrompt, PROMPT_VERSION } from "./prompt";
+import { buildPrompt, PROMPT_VERSION, promptVersionFor } from "./prompt";
 import { DROP_REASONS, type CheckLog, type CheckSectionInput, type DropReason } from "./types";
 import { isBlank, parseModelOutput, validateItems } from "./validate";
 
@@ -23,6 +23,11 @@ function assertInput(input: CheckSectionInput): void {
   if (new Set(ids).size !== ids.length) {
     throw new CheckInputError("정리본 문단 ID가 중복됩니다.");
   }
+  // R-C1-06: 이미지 쪽은 쪽 집합 안에 있고 겹치지 않아야 한다. 형식·크기는 route가 검사한다
+  const imagePages = (input.lecture.images ?? []).map((img) => img.page);
+  const pageSet = new Set(pages.map((p) => p.page));
+  if (imagePages.some((p) => !pageSet.has(p))) throw new CheckInputError("이미지 쪽 번호가 강의록에 없습니다.");
+  if (new Set(imagePages).size !== imagePages.length) throw new CheckInputError("이미지 쪽 번호가 중복됩니다.");
 }
 
 function emptyDropped(): Record<DropReason, number> {
@@ -48,6 +53,7 @@ export async function checkSection(
     extraFieldsIgnored: 0,
     model: null,
     usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+    images: 0, // R-C1-66: 호출하지 않으면 0
   };
   const result: SectionCheckResult = {
     checkId: input.checkId,
@@ -66,7 +72,10 @@ export async function checkSection(
   }
 
   // R-C1-20, R-C1-23~29: 같은 요청으로 최대 2번, 모든 시도가 목차 예산 하나를 함께 쓴다
-  const items = await callWithBudget(buildPrompt(input), client, log);
+  const request = buildPrompt(input);
+  log.images = request.cachedContext.filter((b) => b.type === "image").length; // R-C1-66
+  log.promptVersion = promptVersionFor(log.images); // R-C1-62
+  const items = await callWithBudget(request, client, log);
 
   const outcome = validateItems(items, {
     sectionId: input.section.id,

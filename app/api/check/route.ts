@@ -8,6 +8,7 @@ import { requireUser } from "../../../lib/auth/require-user";
 import { verifyCheck } from "../../../lib/db/checks";
 import {
   CheckInputError,
+  CheckPayloadTooLargeError,
   ClaudeConfigError,
   ClaudeOutputParseError,
   ClaudeRefusalError,
@@ -23,6 +24,7 @@ export const maxDuration = 300;
 
 type CheckRouteErrorCode =
   | "invalid_request"
+  | "payload_too_large"
   | "claude_refused"
   | "claude_output_invalid"
   | "claude_truncated"
@@ -44,9 +46,13 @@ const SERVICE_UNAVAILABLE: RouteError = {
   error: "검사 서비스를 지금 사용할 수 없습니다.",
 };
 
-/** 6절 표 4~12행. 위에서부터 먼저 맞는 행을 쓴다 (R-RT-30~35) */
+/** 6절 표 4~13행. 위에서부터 먼저 맞는 행을 쓴다 (R-RT-30~36) */
 function mapError(e: unknown): RouteError {
   if (e instanceof CheckInputError) return INVALID_REQUEST;
+  // R-RT-36: 이미지 크기 한도 초과 (CheckInputError를 상속하지 않는다)
+  if (e instanceof CheckPayloadTooLargeError) {
+    return { status: 413, code: "payload_too_large", error: "요청 크기가 너무 큽니다." };
+  }
   if (e instanceof ClaudeRefusalError) return { status: 422, code: "claude_refused", error: "이 단원은 검사할 수 없습니다." };
   if (e instanceof ClaudeOutputParseError) {
     return { status: 502, code: "claude_output_invalid", error: "검사 결과를 읽지 못했습니다." };

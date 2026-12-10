@@ -2,10 +2,11 @@
 // 이 파일에는 "server-only"를 넣지 않는다(테스트·스모크 스크립트에서 불러오기 위해). route는 server.ts로만 가져온다 (R-CL-08).
 import Anthropic, { APIError } from "@anthropic-ai/sdk";
 import type {
+  BetaContentBlockParam,
   BetaMessage,
   MessageCreateParamsNonStreaming,
 } from "@anthropic-ai/sdk/resources/beta/messages/messages";
-import type { ClaudeCallOptions, ClaudeClient, ClaudeRequest, ClaudeResponse } from "./claudeClient";
+import type { ClaudeCallOptions, ClaudeClient, ClaudeRequest, ClaudeResponse, ContextBlock } from "./claudeClient";
 import { ClaudeConfigError, ClaudeRefusalError, ClaudeTruncatedError, ClaudeUnavailableError } from "./errors";
 import { MAX_RETRIES, REQUEST_TIMEOUT_MS } from "./limits";
 import { OUTPUT_SCHEMA } from "./prompt";
@@ -52,6 +53,20 @@ export function buildSdkOptions(apiKey: string) {
   return { apiKey, authToken: null, timeout: REQUEST_TIMEOUT_MS, maxRetries: MAX_RETRIES };
 }
 
+/** R-CL-12, 23, 25: 캐시 구간 블록을 SDK 블록으로 바꾸고 마지막 블록에만 cache_control을 단다 */
+function contextContent(blocks: readonly ContextBlock[]): BetaContentBlockParam[] {
+  const last = blocks[blocks.length - 1];
+  if (last === undefined || last.type !== "text") {
+    // R-CL-25: 엔진 버그. 메시지에 블록 내용을 넣지 않는다 (R-CL-36)
+    throw new Error("캐시 구간은 text 블록으로 끝나야 합니다.");
+  }
+  return blocks.map((b, i): BetaContentBlockParam => {
+    const cache = i === blocks.length - 1 ? { cache_control: { type: "ephemeral" as const } } : {};
+    if (b.type === "text") return { type: "text", text: b.text, ...cache };
+    return { type: "image", source: { type: "base64", media_type: b.mediaType, data: b.data }, ...cache };
+  });
+}
+
 /** R-CL-10~17: 순수 함수. 캐시 접두사(①②)가 바뀌지 않게 시각·난수를 넣지 않는다 */
 export function buildMessageParams(req: ClaudeRequest, config: ClientConfig): object {
   // 반환 타입은 명세(§4)대로 object. 조립할 때는 SDK 타입으로 검사한다
@@ -62,10 +77,7 @@ export function buildMessageParams(req: ClaudeRequest, config: ClientConfig): ob
     messages: [
       {
         role: "user",
-        content: [
-          { type: "text", text: req.cachedContext, cache_control: { type: "ephemeral" } },
-          { type: "text", text: req.userContent },
-        ],
+        content: [...contextContent(req.cachedContext), { type: "text", text: req.userContent }],
       },
     ],
     output_config: config.structuredOutput

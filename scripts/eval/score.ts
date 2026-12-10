@@ -325,3 +325,20 @@ export function summarizeRuns(values: readonly (number | null)[]): RunStat | nul
   const sum = xs.reduce((a, b) => a + b, 0);
   return { min: Math.min(...xs), max: Math.max(...xs), mean: sum / xs.length, n: xs.length };
 }
+
+/** 4.12절 R-E-106. 정답별 여러 실행의 찾음·개념 맞음 횟수 */
+export type AnswerTally = { id: string; runs: number; found: number; conceptFound: number };
+
+/** 4.12절 R-E-106. 정답 순서는 첫 실행의 answers 순서. 인자를 바꾸지 않는다 */
+export function answerTallies(runs: readonly RunScore[]): AnswerTally[] {
+  if (runs.length === 0) return [];
+  return runs[0].answers.map(({ id }) => {
+    const scores = runs.map((r) => r.answers.find((a) => a.id === id));
+    return {
+      id,
+      runs: runs.length,
+      found: scores.filter((a) => a?.found).length,
+      conceptFound: scores.filter((a) => a?.conceptFound).length,
+    };
+  });
+}
