@@ -8,7 +8,7 @@ import {
   buildAnnotatedDocxWithReport,
   NOT_FOUND_TITLE,
 } from "../lib/export";
-import { FIXTURE_TEXTS, makeFixtureDocx, readDocx } from "./helpers/docx-fixture";
+import { FIXTURE_TEXTS, makeFixtureDocx, readDocx, TEXTBOX_TEXTS } from "./helpers/docx-fixture";
 
 const DATE = new Date("2026-12-10T00:00:00Z");
 
@@ -126,6 +126,40 @@ describe("annotateDocx (원본 docx에 메모)", () => {
     const read = await readDocx(await annotateDocx(input, [], { date: DATE }));
     expect(read.texts).toEqual(FIXTURE_TEXTS);
     expect(read.commentText.size).toBe(0);
+  });
+});
+
+describe("글상자 문단 (shared/paragraphs.ts 규칙)", () => {
+  const TEXTBOX_ISSUES: Issue[] = [
+    // 글상자 안 문단(p013) → 메모는 바깥 문단(p012)에
+    issue({ id: "tb", targetParagraphId: "p013", targetText: "글상자 안 문장." }),
+    // mc:Fallback 안 문단은 세지 않으므로 글상자 뒤 문단이 p014
+    issue({ id: "after", targetParagraphId: "p014", targetText: "글상자 뒤 문단." }),
+  ];
+
+  it("문단 번호는 공통 함수와 같다 (Fallback 문단은 세지 않음)", async () => {
+    const read = await readDocx(await makeFixtureDocx({ withTextBox: true }));
+    expect(read.texts).toEqual([...FIXTURE_TEXTS, ...TEXTBOX_TEXTS]);
+  });
+
+  it("글상자 안 문단의 메모는 바깥 문단에 달리고 본문은 그대로다", async () => {
+    const input = await makeFixtureDocx({ withTextBox: true });
+    const before = await readDocx(input);
+    const { blob, report } = await annotateDocxWithReport(input, TEXTBOX_ISSUES, { date: DATE });
+    const read = await readDocx(blob);
+
+    expect(report.located.map((l) => [l.issue.id, l.index, l.method])).toEqual([
+      ["tb", 12, "id"],
+      ["after", 13, "id"],
+    ]);
+    expect(commentsOn(read, 11)).toEqual(['[빠졌어요] 개념-tb\n근거: 강의록 1쪽\n"[예시] 인용-tb"\n추가 제안: 제안-tb']);
+    expect(read.commentIdsByParagraph[12]).toEqual([]); // 글상자 안에는 메모 표시가 없다
+    expect(commentsOn(read, 13)[0]).toContain("개념-after");
+    // 글상자 안(Choice·Fallback 모두)에 메모 요소가 들어가지 않았다
+    expect(read.files["word/document.xml"]).not.toMatch(/<w:txbxContent>(?:(?!<\/w:txbxContent>).)*comment/);
+
+    expect(read.texts).toEqual(before.texts);
+    expect(read.allRuns).toEqual(before.allRuns);
   });
 });
 

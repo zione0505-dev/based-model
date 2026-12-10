@@ -22,3 +22,10 @@ export function hasSupabaseEnv(): boolean {
   return Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY);
 }
 
+/**
+ * 개발용 mock 모드에서만 로그인 검사를 건너뛴다.
+ * 배포(NODE_ENV=production)에서는 NEXT_PUBLIC_USE_MOCK=1이 잘못 들어가 있어도 절대 건너뛰지 않는다.
+ */
+export function isAuthBypassed(): boolean {
+  return process.env.NODE_ENV !== "production" && process.env.NEXT_PUBLIC_USE_MOCK === "1";
+}

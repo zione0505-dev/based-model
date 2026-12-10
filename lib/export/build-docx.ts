@@ -2,20 +2,14 @@
 
 import JSZip from "jszip";
 import type { Issue, NoteParagraph } from "../../shared/types";
-import { annotateZip, DOCX_MIME, type AnnotateOptions, type AnnotateReport } from "./annotate-docx";
-import { paragraphId, W_NS } from "./paragraphs";
+import { splitDocxParagraphs } from "../../shared/paragraphs";
+import { annotateZip, DOCX_MIME, W_NS, type AnnotateOptions, type AnnotateReport } from "./annotate-docx";
 
-/** 문단 배열 → 메모 없는 새 docx(JSZip). 문단 하나가 w:p 하나가 되므로 번호가 그대로 맞는다. */
+/**
+ * 문단 배열 → 메모 없는 새 docx(JSZip). 문단 하나가 w:p 하나가 된다.
+ * ID 확인은 buildAnnotatedDocxWithReport에서 shared 공통 함수로 한다.
+ */
 export function buildDocxZip(paragraphs: NoteParagraph[]): JSZip {
-  paragraphs.forEach((p, i) => {
-    if (p.id !== paragraphId(i)) {
-      throw new Error(
-        `문단 ID가 순서와 다릅니다: ${i + 1}번째 문단의 id가 ${p.id}입니다 (기대값 ${paragraphId(i)}). ` +
-          "목차 일부가 아니라 정리본 전체 문단을 p001부터 순서대로 넣어야 합니다.",
-      );
-    }
-  });
-
   const body = paragraphs.map((p) => paragraphXml(p.text)).join("");
   const zip = new JSZip();
   const add = (path: string, xml: string) => zip.file(path, xml, { createFolders: false });
@@ -65,9 +59,25 @@ export async function buildAnnotatedDocxWithReport(
   options: AnnotateOptions = {},
 ): Promise<{ blob: Blob; report: AnnotateReport }> {
   const zip = buildDocxZip(paragraphs);
-  const report = await annotateZip(zip, issues, options);
+  const source = await zip.generateAsync({ type: "arraybuffer" });
+  await assertSameIds(paragraphs, source);
+  const report = await annotateZip(zip, issues, options, source);
   const blob = await zip.generateAsync({ type: "blob", mimeType: DOCX_MIME, compression: "DEFLATE" });
   return { blob, report };
+}
+
+/** 만든 docx를 공통 함수로 다시 읽어 ID가 입력과 같은지 확인한다 (정리본 전체를 p001부터 넣었는지) */
+async function assertSameIds(paragraphs: NoteParagraph[], source: ArrayBuffer): Promise<void> {
+  const actual = await splitDocxParagraphs(source);
+  paragraphs.forEach((p, i) => {
+    const expected = actual[i]?.id;
+    if (p.id !== expected) {
+      throw new Error(
+        `문단 ID가 순서와 다릅니다: ${i + 1}번째 문단의 id가 ${p.id}입니다 (기대값 ${expected}). ` +
+          "목차 일부가 아니라 정리본 전체 문단을 p001부터 순서대로 넣어야 합니다.",
+      );
+    }
+  });
 }
 
 /** 문단 글자 → w:p. 줄바꿈은 w:br, 탭은 w:tab. 빈 문단도 w:p 하나로 남긴다. */

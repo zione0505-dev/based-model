@@ -22,6 +22,8 @@ vi.mock("@supabase/ssr", () => ({
 }));
 
 beforeEach(() => {
+  vi.stubEnv("NODE_ENV", "development");
+  vi.stubEnv("NEXT_PUBLIC_USE_MOCK", "");
   vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "https://example.supabase.co");
   vi.stubEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", "test-publishable-key");
   getUser.mockReset();
@@ -128,5 +130,41 @@ describe("updateSession (proxy)", () => {
     const res = await run("http://localhost:3000/check");
     expect(res.headers.get("location")).toBe("http://localhost:3000/login?next=%2Fcheck");
     expect(getClaims).not.toHaveBeenCalled();
+  });
+
+  describe("NEXT_PUBLIC_USE_MOCK=1 (개발용 로그인 건너뛰기)", () => {
+    it("개발(NODE_ENV=development)이고 mock이면 /check를 로그인 없이 통과", async () => {
+      vi.stubEnv("NEXT_PUBLIC_USE_MOCK", "1");
+      const res = await run("http://localhost:3000/check");
+      expect(res.headers.get("location")).toBeNull();
+      expect(res.headers.get("x-middleware-next")).toBe("1");
+      expect(getClaims).not.toHaveBeenCalled();
+    });
+
+    it("테스트(NODE_ENV=test)도 production이 아니므로 건너뛴다", async () => {
+      vi.stubEnv("NODE_ENV", "test");
+      vi.stubEnv("NEXT_PUBLIC_USE_MOCK", "1");
+      vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", ""); // 환경변수가 없어도 통과
+      const res = await run("http://localhost:3000/results/c-1");
+      expect(res.headers.get("location")).toBeNull();
+    });
+
+    it("production이면 mock=1이어도 로그인 검사를 한다", async () => {
+      vi.stubEnv("NODE_ENV", "production");
+      vi.stubEnv("NEXT_PUBLIC_USE_MOCK", "1");
+      getClaims.mockResolvedValue({ data: null, error: null });
+      const res = await run("http://localhost:3000/check");
+      expect(res.headers.get("location")).toBe("http://localhost:3000/login?next=%2Fcheck");
+      expect(getClaims).toHaveBeenCalled();
+    });
+
+    it("mock 값이 1이 아니면(\"true\", \"0\", 없음) 건너뛰지 않는다", async () => {
+      getClaims.mockResolvedValue({ data: null, error: null });
+      for (const v of ["true", "0", ""]) {
+        vi.stubEnv("NEXT_PUBLIC_USE_MOCK", v);
+        const res = await run("http://localhost:3000/check");
+        expect(res.headers.get("location")).toBe("http://localhost:3000/login?next=%2Fcheck");
+      }
+    });
   });
 });
