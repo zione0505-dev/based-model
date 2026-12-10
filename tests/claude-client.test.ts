@@ -18,7 +18,7 @@ import {
   type ClientConfig,
   type SdkLike,
 } from "../lib/checker/anthropicClient";
-import type { ClaudeRequest } from "../lib/checker/claudeClient";
+import type { ClaudeRequest, ContextBlock } from "../lib/checker/claudeClient";
 import {
   ClaudeConfigError,
   ClaudeRefusalError,
@@ -35,9 +35,11 @@ import { OUTPUT_SCHEMA, PROMPT_VERSION } from "../lib/checker/prompt";
 const FAKE_KEY = "sk-test-FAKEKEY-0000";
 const ENV = { ANTHROPIC_API_KEY: FAKE_KEY };
 
+const CACHED_TEXT = "<lecture>\n[page 1]\nCACHED-② [예시] 이완기말 용적\n</lecture>";
+
 const REQ: ClaudeRequest = {
   system: "SYSTEM-① [예시] 지시문",
-  cachedContext: "<lecture>\n[page 1]\nCACHED-② [예시] 이완기말 용적\n</lecture>",
+  cachedContext: [{ type: "text", text: CACHED_TEXT }],
   userContent: '<section id="s01">\n제목: [예시]\n\n[p001] USER-③ 심박출량\n</section>',
 };
 
@@ -189,7 +191,7 @@ describe("5.2 요청 조립", () => {
       {
         role: "user",
         content: [
-          { type: "text", text: REQ.cachedContext, cache_control: { type: "ephemeral" } },
+          { type: "text", text: CACHED_TEXT, cache_control: { type: "ephemeral" } },
           { type: "text", text: REQ.userContent },
         ],
       },
@@ -264,6 +266,93 @@ describe("5.2 요청 조립", () => {
     expect(create.mock.calls[0][1].signal).toBe(signal);
     expect(create.mock.calls[1][1]).toEqual({ timeout: REQUEST_TIMEOUT_MS });
     expect(create.mock.calls[0][0]).toEqual(create.mock.calls[1][0]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5.2 요청 조립: 쪽 이미지 블록 (비전 입력 1-a, R-CL-12·13·17·23~25)
+// ---------------------------------------------------------------------------
+
+/** JPEG 시작 바이트(FF D8 FF)로 시작하는 가짜 base64. 내용 표식 IMGDATA를 포함한다 */
+const IMG_A = "/9j/IMGDATA-A-0000";
+const IMG_B = "/9j/IMGDATA-B-1111";
+
+const VISION_FIRST = "VISION-PRE\n\n<lecture>\n[page 1]\nCACHED-② [예시] 그림 쪽";
+
+const VISION_BLOCKS: ContextBlock[] = [
+  { type: "text", text: VISION_FIRST },
+  { type: "image", mediaType: "image/jpeg", data: IMG_A },
+  { type: "text", text: "\n\n[page 2]\n[예시] 둘째 쪽" },
+  { type: "image", mediaType: "image/jpeg", data: IMG_B },
+  { type: "text", text: "\n</lecture>\n\n<outline>\n[s01] [예시]\n</outline>" },
+];
+
+const REQ_VISION: ClaudeRequest = { ...REQ, cachedContext: VISION_BLOCKS };
+
+function contentOf(req: ClaudeRequest): Record<string, unknown>[] {
+  const p = buildMessageParams(req, CONFIG_ON) as { messages: { content: Record<string, unknown>[] }[] };
+  expect(p.messages).toHaveLength(1);
+  return p.messages[0].content;
+}
+
+describe("5.2 요청 조립: 쪽 이미지 블록", () => {
+  it("R-CL-12·23 cachedContext 블록을 순서대로 바꾸고 userContent를 맨 뒤에 붙인다", () => {
+    expect(contentOf(REQ_VISION)).toEqual([
+      { type: "text", text: VISION_FIRST },
+      { type: "image", source: { type: "base64", media_type: "image/jpeg", data: IMG_A } },
+      { type: "text", text: "\n\n[page 2]\n[예시] 둘째 쪽" },
+      { type: "image", source: { type: "base64", media_type: "image/jpeg", data: IMG_B } },
+      {
+        type: "text",
+        text: "\n</lecture>\n\n<outline>\n[s01] [예시]\n</outline>",
+        cache_control: { type: "ephemeral" },
+      },
+      { type: "text", text: REQ.userContent },
+    ]);
+  });
+
+  it("R-CL-23 image 블록의 data는 입력과 같은 문자열이다(다시 인코딩하지 않음)", () => {
+    const c = contentOf(REQ_VISION);
+    expect((c[1].source as Record<string, unknown>).data).toBe(IMG_A);
+    expect((c[3].source as Record<string, unknown>).data).toBe(IMG_B);
+  });
+
+  it("R-CL-12·13 이미지가 있어도 cache_control은 캐시 구간의 마지막 블록 하나뿐이다", () => {
+    const c = contentOf(REQ_VISION);
+    const marked = c.map((b, i) => (b.cache_control ? i : -1)).filter((i) => i >= 0);
+    expect(marked).toEqual([VISION_BLOCKS.length - 1]);
+    expect(countOccurrences(JSON.stringify(buildMessageParams(REQ_VISION, CONFIG_ON)), '"cache_control"')).toBe(1);
+    expect(countOccurrences(JSON.stringify(buildMessageParams(REQ_VISION, CONFIG_OFF)), '"cache_control"')).toBe(1);
+  });
+
+  it("R-CL-17 이미지가 있는 입력도 두 번 조립하면 깊은 비교로 같다", () => {
+    expect(buildMessageParams(structuredClone(REQ_VISION), CONFIG_ON)).toEqual(
+      buildMessageParams(REQ_VISION, CONFIG_ON),
+    );
+  });
+
+  it("R-CL-24 이미지가 없으면 content는 변경 전 모양과 같다", () => {
+    expect(contentOf(REQ)).toEqual([
+      { type: "text", text: CACHED_TEXT, cache_control: { type: "ephemeral" } },
+      { type: "text", text: REQ.userContent },
+    ]);
+  });
+
+  it.each([
+    ["빈 배열", [] as ContextBlock[]],
+    ["마지막이 image", VISION_BLOCKS.slice(0, 4)],
+  ])("R-CL-25 cachedContext가 %s이면 throw, SDK 호출 0회, 메시지에 내용 없음", async (_label, blocks) => {
+    const bad: ClaudeRequest = { ...REQ, cachedContext: blocks };
+    const err = errorOf(() => buildMessageParams(bad, CONFIG_ON));
+    expect(err).toBeInstanceOf(Error);
+    for (const fragment of ["IMGDATA", "CACHED-②", "USER-③", "VISION-PRE"]) {
+      expect((err as Error).message).not.toContain(fragment);
+    }
+
+    const { sdk, create } = fakeSdk();
+    const client = createAnthropicClaudeClient({ env: ENV, sdk });
+    await expect(client.complete(bad)).rejects.toBeInstanceOf(Error);
+    expect(create).toHaveBeenCalledTimes(0);
   });
 });
 

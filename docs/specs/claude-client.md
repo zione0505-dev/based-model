@@ -157,14 +157,17 @@ export { createAnthropicClaudeClient, isClaudeApiError } from "./anthropicClient
 |---|---|---|
 | R-CL-10 | Ubiquitous | 요청은 `model: config.model`, `max_tokens: 16000`이어야 한다. 스트리밍하지 않는다. |
 | R-CL-11 | Ubiquitous | `system`은 `req.system` 문자열을 그대로 쓴다. |
-| R-CL-12 | Ubiquitous | `messages`는 `user` 메시지 하나이고, 내용은 text 블록 두 개다. 첫 블록은 `req.cachedContext`이며 `cache_control: { type: "ephemeral" }`을 단다. 둘째 블록은 `req.userContent`다. 두 텍스트는 바꾸지 않는다. |
-| R-CL-13 | Ubiquitous | 요청 전체에서 `cache_control`은 R-CL-12의 한 곳에만 있어야 한다. 최상위 `cache_control`은 두지 않는다. 캐시되는 구간은 ①(system)과 ② 전체다. |
+| R-CL-12 | Ubiquitous | `messages`는 `user` 메시지 하나다. 내용은 `req.cachedContext`의 블록을 순서대로 바꾼 것(R-CL-23) 뒤에 `req.userContent` text 블록 하나를 붙인 배열이다. `cachedContext`의 **마지막 블록에만** `cache_control: { type: "ephemeral" }`을 단다. 텍스트와 이미지 데이터는 바꾸지 않는다. |
+| R-CL-13 | Ubiquitous | 요청 전체에서 `cache_control`은 R-CL-12의 한 곳에만 있어야 한다. 최상위 `cache_control`은 두지 않는다. 캐시되는 구간은 ①(system)과 ② 전체(이미지 포함)다. |
 | R-CL-14 | Ubiquitous | `output_config.effort`는 `"medium"`이다. `thinking`, `temperature`, `top_p`, `top_k`는 넣지 않는다(두 모델 모두 adaptive 사고가 기본으로 켜진다). |
 | R-CL-15 | Where | 구조화 출력이 켜져 있으면 `output_config.format`은 `{ type: "json_schema", schema: OUTPUT_SCHEMA }`이다. 꺼져 있으면 `format` 키를 넣지 않는다(`effort`는 유지). |
 | R-CL-16 | Ubiquitous | 요청에는 `betas: ["server-side-fallback-2026-07-01"]`와 `fallbacks: "default"`가 있어야 한다. 구조화 출력을 끄더라도 fallback은 유지한다. |
 | R-CL-17 | Ubiquitous | `buildMessageParams`는 순수 함수다. 같은 입력이면 깊은 비교로 같은 값을 반환하고, 시각·난수·호출 횟수에 의존하지 않는다(캐시 접두사가 바뀌지 않게). |
 | R-CL-18 | When | `complete(req, options)`가 불리면 시스템은 `sdk.beta.messages.create`를 정확히 1번 호출해야 한다. |
 | R-CL-19 | When | `create`의 두 번째 인자(요청별 옵션)는 `{ timeout: options.timeoutMs, signal: options.signal }`이어야 한다. `options`가 없으면 `{ timeout: REQUEST_TIMEOUT_MS }`이다. 요청 본문(첫 인자)은 `options`와 상관없이 R-CL-17대로 같다(캐시 접두사 유지). |
+| R-CL-23 | Ubiquitous | `ContextBlock`은 다음처럼 바꾼다. text → `{ type: "text", text }`. image → `{ type: "image", source: { type: "base64", media_type: "image/jpeg", data } }`(`data`는 같은 문자열, 다시 인코딩하지 않음). 블록 순서는 바꾸지 않고, 블록을 합치거나 나누지 않는다. |
+| R-CL-24 | Where | `cachedContext`가 text 블록 하나이면(이미지 없음) 요청 본문은 이번 변경 전과 같아야 한다. 즉 `content`는 `[{ type: "text", text: <cachedContext[0].text>, cache_control: { type: "ephemeral" } }, { type: "text", text: req.userContent }]`이다(캐시 접두사와 기존 평가 결과 유지). |
+| R-CL-25 | If-Then | `cachedContext`가 빈 배열이거나 마지막 블록이 text가 아니면 `buildMessageParams`는 SDK를 부르기 전에 `Error`를 throw한다(엔진 버그. R-C1-18 ④로 생기지 않는다). 메시지에 블록 내용을 넣지 않는다. |
 
 ### 5.3 출력 스키마 (`OUTPUT_SCHEMA`)
 
@@ -184,7 +187,7 @@ export { createAnthropicClaudeClient, isClaudeApiError } from "./anthropicClient
 | R-CL-33 | Ubiquitous | `usage`는 응답 `usage`의 `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`를 각각 `inputTokens`, `outputTokens`, `cacheCreationInputTokens`, `cacheReadInputTokens`로 옮긴다. 값이 없거나 `null`이면 0이다. |
 | R-CL-34 | Ubiquitous | `model`은 응답의 `model` 값이다. fallback이 일어나면 실제로 응답한 모델이 들어간다. |
 | R-CL-35 | If-Then | SDK가 throw하면(재시도 후 최종 실패 포함) 시스템은 `classifyUnavailable(err)`로 먼저 분류해야 한다. 결과가 `ClaudeUnavailableError`이면 그것을 throw하고, `null`이면 원래 오류 객체를 감싸거나 바꾸지 않고 그대로 전달한다. |
-| R-CL-36 | Ubiquitous | 이 모듈이 만드는 오류 메시지에는 API 키, 강의록·정리본 텍스트, 모델 응답 원문을 넣지 않아야 한다. |
+| R-CL-36 | Ubiquitous | 이 모듈이 만드는 오류 메시지에는 API 키, 강의록·정리본 텍스트, 이미지 데이터, 모델 응답 원문을 넣지 않아야 한다. |
 
 ### 5.5 다시 보내도 성공하지 않는 오류 (`classifyUnavailable`)
 
@@ -230,12 +233,15 @@ export { createAnthropicClaudeClient, isClaudeApiError } from "./anthropicClient
 | R-CL-03, 06 | `buildSdkOptions("k")` → `{ apiKey: "k", authToken: null, timeout: 60000, maxRetries: 1 }` (`limits.ts` 값과 같음) |
 | R-CL-04 | `ANTHROPIC_MODEL` 없음 / `""` / `"  "` → `claude-sonnet-5-5`. `" claude-opus-5-5 "` → `claude-opus-5-5` |
 | R-CL-05 | `claude-opus-4-8`, 오타 → `ClaudeConfigError`, 메시지에 키 값 없음 |
-| R-CL-10~12 | 요청의 `model`, `max_tokens`, `system`, 두 블록 순서·내용·`cache_control` 일치 |
-| R-CL-13 | 요청 JSON 전체에서 `cache_control`이 정확히 1개 |
+| R-CL-10~12 | 요청의 `model`, `max_tokens`, `system`, 블록 순서·내용·`cache_control` 일치. 기존 테스트는 `cachedContext: [{ type: "text", text }]`로 입력만 바꾼다 |
+| R-CL-12, 23 | `[text, image, text, image, text]` → `content`가 같은 순서의 5개 + `userContent`, image는 `source.type: "base64"`, `media_type: "image/jpeg"`, `data`가 입력과 같은 문자열. `cache_control`은 5번째(마지막 캐시) 블록에만 있고 image 블록과 `userContent` 블록에는 없음 |
+| R-CL-24 | 이미지 없는 입력 → `content`가 변경 전 모양의 리터럴과 깊은 비교로 같음 |
+| R-CL-25 | `cachedContext: []` / 마지막이 image → throw, 가짜 SDK 호출 0회 |
+| R-CL-13 | 요청 JSON 전체에서 `cache_control`이 정확히 1개 (이미지 없음·있음 모두) |
 | R-CL-14 | `output_config.effort = "medium"`, `thinking`·`temperature`·`top_p`·`top_k` 키 없음 |
 | R-CL-15 | 켬 → `format`이 `{ type: "json_schema", schema: OUTPUT_SCHEMA }`. 끔 → `format` 키 없음, `effort` 있음 |
 | R-CL-16 | 켬·끔 모두 `betas`와 `fallbacks: "default"` 있음 |
-| R-CL-17 | 같은 입력으로 두 번 조립 → 깊은 비교로 같음 |
+| R-CL-17 | 같은 입력으로 두 번 조립 → 깊은 비교로 같음 (이미지 있는 입력 포함) |
 | R-CL-18 | `complete` 1번 → `create` 1번, 받은 본문 = `buildMessageParams(req, config)` |
 | R-CL-19 | `complete(req, { timeoutMs: 40000, signal })` → 두 번째 인자 `{ timeout: 40000, signal }`(같은 signal 객체). 옵션 없음 → `{ timeout: 60000 }`. 두 경우 본문은 같음 |
 | R-CL-20 | `OUTPUT_SCHEMA`의 필드 7개가 모두 required, `additionalProperties: false`, category enum 3개, `sourcePage`는 integer |
@@ -246,7 +252,7 @@ export { createAnthropicClaudeClient, isClaudeApiError } from "./anthropicClient
 | R-CL-33 | usage 4개 매핑. cache 필드 `null`·없음 → 0 |
 | R-CL-34 | 응답 `model`이 요청 모델과 다름(fallback) → 응답 값 그대로 |
 | R-CL-35 | 가짜 SDK가 일반 `Error`, SDK 429·500·400(다른 메시지) 오류를 throw → 같은 오류 객체(`toBe`) 전달, `create` 1번. SDK 401을 throw → `ClaudeUnavailableError`, `create` 1번 |
-| R-CL-36 | 위 오류들의 메시지에 키·`cachedContext`·`userContent`·응답 텍스트 조각이 없음 |
+| R-CL-36 | 위 오류들의 메시지에 키·`cachedContext`(텍스트·이미지 `data` 표식)·`userContent`·응답 텍스트 조각이 없음 |
 | R-CL-37 | `APIError.generate(status, body, undefined, new Headers())`로 만든 SDK 오류로 확인: 401 → `auth`, 403 → `auth`, 402 → `billing`, 400 + `error.type: "billing_error"` → `billing`, 400 + `invalid_request_error` + "Your credit balance is too low…" → `billing`(대문자로 바꾼 문구도 같음). 각각 `status`를 보존. 400 다른 메시지·404·408·429·500·529·`APIConnectionError`·`APIUserAbortError`·`new Error()`·문자열·`null` → `null` |
 | R-CL-38 | `ClaudeUnavailableError`의 `message`에 SDK 오류 메시지 표식(`SDK-MSG-…`)이 없음. `code === "CLAUDE_UNAVAILABLE"`, `name === "ClaudeUnavailableError"` |
 | R-CL-39 | SDK `APIError`·`RateLimitError`·`APIConnectionError` → 참. `new Error()`, `ClaudeRefusalError`, `null` → 거짓. `server.ts`가 `isClaudeApiError`를 내보냄(파일 내용 검사) |
@@ -264,6 +270,7 @@ R-CL-07(SDK 재시도 동작)은 SDK의 책임이라 단위 테스트하지 않�
 - **`PARSE_RETRY_MIN_REMAINING_MS`(30초)**: 정상 호출 시간을 모르는 상태에서 정한 값이다. 스모크 스크립트와 테스트 세트의 실제 호출 시간을 보고 조정한다.
 - **`tsx --env-file`**: tsx가 Node의 `--env-file` 옵션을 그대로 넘기는지 구현할 때 확인한다. 안 되면 `node --env-file=.env.local --import tsx scripts/smoke-check.ts`로 바꾸고 R-CL-40을 고친다.
 - **route의 HTTP 매핑**: `docs/specs/check-route.md` 6절로 옮겼다. `ClaudeConfigError`·`ClaudeUnavailableError` → 503 `service_unavailable`, 그 밖의 SDK 오류(재시도 후 남은 `RateLimitError` 포함) → 502 `claude_upstream_error`.
+- **이미지와 캐시 최소 길이·요청 크기**: 이미지 토큰도 캐시 구간에 들어간다. 요청 크기 한도는 route(`check-route.md` R-RT-24~27)와 렌더러 예산(`render-pages.md`)이 맡고, 이 모듈은 크기를 검사하지 않는다.
 - **평가 스크립트**: `ClaudeUnavailableError`가 나면 전체를 멈추게 하는 수정은 route 잠금 커밋 뒤 별도로 한다.
 
 ## 10. 변경 이력
@@ -274,3 +281,4 @@ R-CL-07(SDK 재시도 동작)은 SDK의 책임이라 단위 테스트하지 않�
 | 2026-12-10 | 시간 값 변경: 시도 1번 타임아웃 90초 → 60초, SDK `maxRetries` 2 → 1. 값을 `lib/checker/limits.ts`로 옮김. `complete`가 `{ timeoutMs, signal }`을 받아 SDK 요청별 옵션으로 넘김(R-CL-19). 목차 예산 240초는 `checkSection`이 관리(check-claude.md R-C1-27~29). | A 강지원 |
 | 2026-12-10 | R-CL-31에 `stop_reason: "model_context_window_exceeded"`(SDK 1.18.0 타입에 있는 값)를 추가해 `ClaudeTruncatedError`로 묶음. 컨텍스트 창을 넘겨 응답이 잘린 경우도 같은 요청 재시도로 나아지지 않기 때문. 테스트 1개 추가. | A 강지원 |
 | 2026-12-10 | 5.5절 추가. 크레딧 부족(400 "credit balance is too low", 402, `billing_error`)과 인증·권한 실패(401, 403)를 `ClaudeUnavailableError`(`CLAUDE_UNAVAILABLE`, `reason`, `status`)로 바꿔 던짐(R-CL-37, 38). R-CL-35를 "분류한 뒤 해당 없으면 그대로 전달"로 수정. route가 SDK를 모르고도 SDK 오류를 구분하도록 `isClaudeApiError`를 `server.ts`로 내보냄(R-CL-39). 2026-12-10 평가에서 크레딧 부족 때 재시도가 반복되고 실패 단원만 남은 일 때문. 9절 route 매핑은 `check-route.md`로 옮김. | A 강지원 |
+| 2026-12-10 | 비전 입력 1-a. `ClaudeRequest.cachedContext`가 블록 배열(`ContextBlock[]`, text·image)이 됨. R-CL-12·13·36 수정, R-CL-23(image 블록 모양), R-CL-24(이미지 없으면 변경 전과 같은 요청), R-CL-25(빈 배열·마지막이 image면 throw) 추가. `cache_control`은 캐시 구간의 마지막 블록 하나. | A 강지원 |

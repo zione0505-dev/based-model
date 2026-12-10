@@ -346,6 +346,70 @@ describe("5.3 오류 매핑", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 비전 입력 1-a: 이미지 크기 초과 (R-RT-26, 27, 36, 6절 5행)
+// ---------------------------------------------------------------------------
+
+/** 디코딩 크기가 n바이트이고 FF D8 FF로 시작하는 JPEG 모양 base64. 끝에 표식 바이트를 넣지 않고 길이만 맞춘다 */
+function jpegBase64(n: number): string {
+  const bytes = Buffer.alloc(n, 0x41);
+  bytes[0] = 0xff;
+  bytes[1] = 0xd8;
+  bytes[2] = 0xff;
+  return bytes.toString("base64");
+}
+
+describe("비전 입력: 413과 이미지 회귀", () => {
+  it("R-RT-36 이미지 한 장이 300,001바이트 → 413 payload_too_large, verifyCheck 1회, client·checkSection 0회", async () => {
+    const body = requestBody();
+    body.lecture.images = [{ page: 1, mediaType: "image/jpeg", data: jpegBase64(300_001) }];
+    const { response } = await post(body);
+    expect(response.status).toBe(413);
+    expect(await response.json()).toStrictEqual({ error: "요청 크기가 너무 큽니다.", code: "payload_too_large" });
+    expect(verifyCheck).toHaveBeenCalledTimes(1);
+    expect(createAnthropicClaudeClient).not.toHaveBeenCalled();
+    expect(checkSection).not.toHaveBeenCalled();
+  });
+
+  it("R-RT-41 413도 console.error 1회, code가 들어 있다", async () => {
+    const body = requestBody();
+    body.lecture.images = [{ page: 1, mediaType: "image/jpeg", data: jpegBase64(300_001) }];
+    await post(body);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(logged(error)).toContain("payload_too_large");
+  });
+
+  it("R-RT-26 이미지가 없는 정상 요청 → checkSection 입력에 images 키가 없다", async () => {
+    await post(requestBody());
+    const [input] = checkSection.mock.calls[0] as [{ lecture: Record<string, unknown> }, unknown];
+    expect("images" in input.lecture).toBe(false);
+  });
+
+  it("R-RT-26 이미지가 있는 정상 요청 → checkSection 입력에 같은 images (여분 키 제거)", async () => {
+    const body = requestBody();
+    const data = jpegBase64(1000);
+    body.lecture.images = [{ page: 1, mediaType: "image/jpeg", data, extra: "x" }];
+    await post(body);
+    expect(checkSection).toHaveBeenCalledTimes(1);
+    const [input] = checkSection.mock.calls[0] as [{ lecture: { images: unknown } }, unknown];
+    expect(input.lecture.images).toStrictEqual([{ page: 1, mediaType: "image/jpeg", data }]);
+  });
+
+  it("R-RT-27·42 이미지 형식 오류(400)·크기 초과(413) 로그에 data가 없다", async () => {
+    const marker = "IMGMARKER";
+    const bad = requestBody();
+    bad.lecture.images = [{ page: 1, mediaType: "image/png", data: `/9j/${marker}` }];
+    expect((await post(bad)).response.status).toBe(400);
+    const big = requestBody();
+    const data = jpegBase64(300_001);
+    big.lecture.images = [{ page: 1, mediaType: "image/jpeg", data }];
+    expect((await post(big)).response.status).toBe(413);
+    const text = logged(info) + logged(error);
+    expect(text).not.toContain(marker);
+    expect(text).not.toContain(data.slice(0, 40));
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 5.4 로그
 // ---------------------------------------------------------------------------
 
