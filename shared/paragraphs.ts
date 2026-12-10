@@ -3,7 +3,7 @@
 // 브라우저와 Node 양쪽에서 돌아가야 하므로 fflate와 @xmldom/xmldom만 쓴다. (R-P-05)
 
 import { strFromU8, unzipSync } from "fflate";
-import { DOMParser, type Node as XmlNode } from "@xmldom/xmldom";
+import { DOMParser, type Document as XmlDocument, type Element as XmlElement, type Node as XmlNode } from "@xmldom/xmldom";
 
 export type Paragraph = { id: string; text: string; isEmpty: boolean };
 
@@ -92,7 +92,11 @@ function findBody(xml: string): XmlNode {
     const reason = e instanceof Error ? e.message : String(e);
     throw new Error(`document.xml을 XML로 읽을 수 없습니다 (${reason}).`);
   }
+  return bodyOf(root);
+}
 
+/** 루트 w:document의 w:body. 없으면 R-P-22 오류 */
+function bodyOf(root: XmlNode | null): XmlNode {
   if (root && isW(root, "document")) {
     for (let c = root.firstChild; c; c = c.nextSibling) {
       if (isW(c, "body")) return c;
@@ -167,6 +171,23 @@ function toParagraph(c: Collected, i: number): Paragraph {
 
 export async function splitDocxParagraphs(buf: ArrayBuffer): Promise<Paragraph[]> {
   return collectDocx(buf).map(toParagraph);
+}
+
+// ---------------------------------------------------------------------------
+// docx 문단과 XML 요소 (4.6절, Word 메모 출력용)
+// ---------------------------------------------------------------------------
+
+/** 문단과 그 문단의 w:p 요소. element는 받은 Document 안의 실제 노드 (R-P-62) */
+export type DocxParagraphElement = Paragraph & { element: XmlElement };
+
+/**
+ * 이미 파싱된 document.xml에서 splitDocxParagraphs와 같은 순서·ID로 문단과 w:p 요소를 돌려준다. (R-P-60~64)
+ * 문단 규칙은 collect 하나만 쓴다. doc은 바꾸지 않는다.
+ */
+export function splitDocxParagraphElements(doc: XmlDocument): DocxParagraphElement[] {
+  const collected: Collected[] = [];
+  collect(bodyOf(doc.documentElement), null, false, false, collected);
+  return collected.map((c, i) => ({ ...toParagraph(c, i), element: c.el as XmlElement }));
 }
 
 // ---------------------------------------------------------------------------
