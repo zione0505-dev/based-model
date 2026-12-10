@@ -21,6 +21,7 @@ import {
   saveLecture,
   startCheck,
   CheckError,
+  CHECK_NOT_FOUND_MSG,
   SERVICE_UNAVAILABLE_MSG,
   canRetryManually,
   type SavedLecture,
@@ -121,7 +122,8 @@ export default function CheckPage() {
   const [resuming, setResuming] = useState(false);
   const [resumeBlockedUntil, setResumeBlockedUntil] = useState<number | null>(null);
   // 이 checkId를 더 쓸 수 없어(404·409) 모두 멈췄는지
-  const [checkGone, setCheckGone] = useState(false);
+  /** 404·409로 이 checkId를 더 쓸 수 없을 때의 안내 문구 (null = 아님) */
+  const [checkGone, setCheckGone] = useState<string | null>(null);
   // 오늘 남은 검사 횟수 · 제한 안내 (검사 시작 응답·오류로 갱신)
   const { quota, notice: quotaNotice, setQuota, setNotice } = useCheckQuota();
 
@@ -176,12 +178,12 @@ export default function CheckPage() {
 
   /**
    * 404 check_not_found · 409 check_expired · 400 invalid_check_id: 이 checkId로는 어느 단원도 검사할 수 없다.
-   * 계약대로 검사를 처음부터 다시 시작해야 하므로, 남은 전송을 모두 멈추고 "처음부터 다시 검사"를 보여 준다.
-   * 다시 시작은 하루 횟수를 1 쓰므로 자동으로 하지 않는다.
+   * 계약대로 검사를 처음부터 다시 시작해야 하므로, 남은 전송을 모두 멈추고 안내와 "업로드 화면으로 돌아가기"를 보여 준다.
+   * 재시도하지 않는다. 다시 시작은 하루 횟수를 1 쓰므로 사용자가 업로드 화면에서 직접 누른다.
    */
-  function handleCheckGone() {
+  function handleCheckGone(message: string) {
     runSeq.current++;
-    setCheckGone(true);
+    setCheckGone(message);
     setServiceDown(false);
     setResuming(false);
     setStates((prev) =>
@@ -275,10 +277,11 @@ export default function CheckPage() {
       // 저장이 안 돼도(용량 초과) 이번 화면에서는 그대로 쓸 수 있다.
       saveLecture(saved);
       setLecture({ kind: "ready", lecture: saved });
-    } catch {
-      // 암호 걸린 PDF 등 드문 경우도 모두 이 안내로 보여 준다.
+    } catch (error) {
+      // 암호 걸린 PDF·손상된 파일 등은 api.ts가 고른 안내(CheckError)를, 그 밖은 기본 안내를 보여 준다.
       if (seq !== readSeq.current) return;
-      setLecture({ kind: "error", fileName: file.name, message: MSG.other });
+      const message = error instanceof CheckError ? error.message : MSG.other;
+      setLecture({ kind: "error", fileName: file.name, message });
     }
   }
 
@@ -314,7 +317,7 @@ export default function CheckPage() {
           return "unavailable";
         }
         if (kind === "checkGone") {
-          handleCheckGone();
+          handleCheckGone(error instanceof Error ? error.message : CHECK_NOT_FOUND_MSG);
           return "checkGone";
         }
         // 429 section_retry_limit: 이 단원은 더 보내지 않는다. 다른 단원은 계속 간다.
@@ -374,7 +377,7 @@ export default function CheckPage() {
       setServiceDown(false);
       setResuming(false);
       setResumeBlockedUntil(null);
-      setCheckGone(false);
+      setCheckGone(null);
       setStates(
         Object.fromEntries(
           result.sections.map((s) => [s.sectionId, { kind: "waiting" } as SectionState]),
@@ -460,7 +463,7 @@ export default function CheckPage() {
   }
 
   function handleRetry(sectionId: string) {
-    if (!run || authExpired || serviceDown || checkGone) return;
+    if (!run || authExpired || serviceDown || checkGone !== null) return;
     // 사용자가 누른 다시 검사는 한 번만 보낸다. (자동 재시도는 처음 검사에서만)
     void checkOne(run, sectionId, runSeq.current, 0);
   }
@@ -473,13 +476,7 @@ export default function CheckPage() {
     setServiceDown(false);
     setResuming(false);
     setResumeBlockedUntil(null);
-    setCheckGone(false);
-  }
-
-  /** 404·409 뒤 "처음부터 다시 검사": 올려 둔 두 파일로 /api/check/start부터 다시 한다. */
-  function handleRestart() {
-    handleBack();
-    void handleStart();
+    setCheckGone(null);
   }
 
   function finish(target: Run) {
@@ -522,7 +519,6 @@ export default function CheckPage() {
             resuming={resuming}
             resumeBlockedUntil={resumeBlockedUntil}
             checkGone={checkGone}
-            onRestart={handleRestart}
           />
         </div>
       </main>

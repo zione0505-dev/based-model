@@ -12,7 +12,8 @@ import type {
   NoteParagraph,
   SaveRequest,
 } from "@/shared/types";
-import { splitDocxParagraphs, splitTextParagraphs } from "@/shared/paragraphs";
+import type { OutlinedParagraph } from "@/shared/paragraphs";
+import { MAX_SECTIONS, splitSections } from "@/shared/sections";
 import { hasSupabaseEnv, loginRedirectPath, safeNextPath } from "@/lib/auth";
 import { createSupabaseBrowserClient } from "@/lib/auth/client";
 import mockResult from "@/shared/mock-result.json";
@@ -21,19 +22,70 @@ import type { ExtractPagesResult } from "./extractPages.mock";
 
 export type { ExtractPagesResult };
 
+const USE_MOCK = process.env.NEXT_PUBLIC_USE_MOCK === "1";
+
 /**
- * PDF에서 쪽별 글자를 뽑는다. PDF 라이브러리가 첫 화면·서버 번들에 들어가지 않도록 부를 때 동적 import한다.
- * A의 추출 함수(계약: shared/extractPages.browser)가 main에 들어오면 이 import 한 곳만 바꾼다. 화면은 이 함수만 쓴다.
+ * C의 /api/save·/api/rating·/api/feedback이 main에 들어오면 true로 바꾼다.
+ * 그 전에는 실제 모드에서도 mock처럼 잠깐 기다린 뒤 성공한 것으로 둔다(없는 API라 404가 나므로).
+ */
+const SAVE_APIS_READY = false;
+const FAKE_SAVE_APIS = USE_MOCK || !SAVE_APIS_READY;
+
+// ---------------------------------------------------------------------------
+// 텍스트 추출 (A의 shared/extractPages.browser. PDF 라이브러리가 서버·첫 화면 번들에 들어가지 않게 동적 import)
+// ---------------------------------------------------------------------------
+
+/** 계약 문서의 ExtractError.code별 안내 문구 */
+const EXTRACT_ERROR_MSG: Record<string, string> = {
+  UNSUPPORTED_FORMAT: "강의록은 PDF, 정리본은 Word(docx)·PDF·TXT 파일만 올릴 수 있어요.",
+  SCANNED_PDF: "글자를 읽을 수 없는 PDF예요. 스캔본이라면 글자 인식(OCR)을 거친 파일을 올려 주세요.",
+  ENCRYPTED_PDF: "암호가 걸린 PDF예요. 암호를 해제한 뒤 다시 올려 주세요.",
+  CORRUPT_FILE: "파일을 열 수 없어요. 파일이 손상되지 않았는지 확인해 주세요.",
+};
+
+function loadExtractor() {
+  return import("@/shared/extractPages.browser");
+}
+
+/** 추출 오류를 화면용 CheckError로. err.message(개발자용)는 화면에 쓰지 않는다. */
+async function extractFailure(error: unknown, fallback: string): Promise<CheckError> {
+  if (error instanceof CheckError) return error;
+  const { ExtractError } = await loadExtractor();
+  const message = error instanceof ExtractError ? EXTRACT_ERROR_MSG[error.code] : undefined;
+  return new CheckError("other", message ?? fallback);
+}
+
+/**
+ * 강의록 PDF에서 쪽별 글자를 뽑는다. 화면은 이 함수만 쓴다.
+ * 실제: shared/extractPages.browser의 extractLecturePages. mock: extractPages.mock(파일 이름으로 결과를 정함).
+ * 스캔본(SCANNED_PDF)은 isScanned: true로, 나머지 추출 오류는 안내 문구가 담긴 CheckError로 돌려준다.
  */
 export async function extractPages(
   file: File,
   onProgress?: (done: number, total: number) => void,
 ): Promise<ExtractPagesResult> {
-  const { extractPages: extract } = await import("./extractPages.mock");
-  return extract(file, onProgress);
+  if (USE_MOCK) {
+    const { extractPages: extract } = await import("./extractPages.mock");
+    return extract(file, onProgress);
+  }
+  const { extractLecturePages, ExtractError } = await loadExtractor();
+  try {
+    const { pages, unreadablePages } = await extractLecturePages(file, { onProgress });
+    return {
+      // 글자는 다듬지 않고 그대로 둔다(같은 검사의 모든 /api/check 호출에서 똑같아야 캐시가 맞는다).
+      pages: pages.map((p) => ({ n: p.page, text: p.text })),
+      numPages: pages.length,
+      emptyPages: unreadablePages,
+      isScanned: false,
+      totalChars: pages.reduce((sum, p) => sum + p.text.length, 0),
+    };
+  } catch (error) {
+    if (error instanceof ExtractError && error.code === "SCANNED_PDF") {
+      return { pages: [], numPages: 0, emptyPages: [], isScanned: true, totalChars: 0 };
+    }
+    throw await extractFailure(error, "이 파일은 읽어 오지 못했어요. 다른 파일로 한 번 더 올려 주시겠어요?");
+  }
 }
-
-const USE_MOCK = process.env.NEXT_PUBLIC_USE_MOCK === "1";
 
 // ---------------------------------------------------------------------------
 // 로그인 (C의 lib/auth를 쓴다)
@@ -120,8 +172,8 @@ export function goToLogin(returnTo?: string): void {
 
 /** 하루 검사 횟수. C의 POST /api/check/start 기준 (팀 대화). 계약 문서 반영 전 */
 export const DAILY_CHECK_LIMIT = 5;
-/** 한 번에 검사할 수 있는 목차 수 */
-export const MAX_SECTIONS = 30;
+/** 한 번에 검사할 수 있는 목차 수 (shared/sections의 값) */
+export { MAX_SECTIONS };
 
 export interface CheckQuota {
   remaining: number;
@@ -323,8 +375,11 @@ function errorFromResponse(status: number, data: unknown): CheckError {
     return new CheckError("upstream", "잠시 문제가 생겼어요. 다시 검사해 주세요.", extra);
   }
   // 계약: 이 checkId로는 더 검사할 수 없다 → 검사를 처음부터 다시 시작(하루 횟수 1 차감)
-  if (code === "check_not_found" || code === "check_expired" || code === "invalid_check_id") {
-    return new CheckError("checkGone", CHECK_GONE_MSG, extra);
+  if (code === "check_expired") {
+    return new CheckError("checkGone", CHECK_EXPIRED_MSG, extra);
+  }
+  if (code === "check_not_found" || code === "invalid_check_id") {
+    return new CheckError("checkGone", CHECK_NOT_FOUND_MSG, extra);
   }
   if (code === "claude_refused" || status === 422) {
     return new CheckError("refused", "이 단원은 검사할 수 없었어요.", extra);
@@ -349,8 +404,10 @@ function errorFromResponse(status: number, data: unknown): CheckError {
 export const SERVICE_UNAVAILABLE_MSG =
   "서비스를 잠시 쓸 수 없어요. 잠시 뒤 다시 시도해 주세요.";
 
-export const CHECK_GONE_MSG =
-  "이 검사 정보를 더 쓸 수 없어요(만료됐거나 찾을 수 없어요). 처음부터 다시 검사해 주세요.";
+/** 404 check_not_found · 400 invalid_check_id */
+export const CHECK_NOT_FOUND_MSG = "검사를 다시 시작해 주세요.";
+/** 409 check_expired */
+export const CHECK_EXPIRED_MSG = "검사 시간이 지났어요(24시간). 새로 시작해 주세요.";
 
 // ---------------------------------------------------------------------------
 // 단원 목록 (outline)
@@ -367,59 +424,6 @@ export function sectionIdAt(index: number): string {
   return `s${String(index + 1).padStart(2, "0")}`;
 }
 
-/**
- * 밖(서버 또는 A의 목차 나누기)에서 나눠 준 단원.
- * 단원에 속한 문단 ID 목록이 있어야 note.paragraphs를 고를 수 있다. 모양은 A와 합의해 맞춘다.
- */
-export interface ProvidedSection {
-  id: string;
-  title: string;
-  paragraphIds: string[];
-}
-
-const SECTION_ID = /^s\d{2,}$/;
-
-/**
- * 나눠 준 단원(provided)이 쓸 만하면 그대로, 아니면 정리본 전체를 단원 하나(s01, 제목은 파일 이름)로 둔다.
- * 화면은 startCheck가 돌려준 sections만 보므로, 단원을 나누는 곳이 생겨도 화면은 고치지 않는다.
- */
-function resolveSections(
-  provided: ProvidedSection[] | null | undefined,
-  paragraphs: NoteParagraph[],
-  fileName: string,
-): { outline: OutlineItem[]; members: Map<string, NoteParagraph[]> } {
-  const byId = new Map(paragraphs.map((p) => [p.id, p]));
-  if (provided && provided.length > 0) {
-    const ids = new Set<string>();
-    const valid = provided.every((s) => {
-      if (!SECTION_ID.test(s.id) || ids.has(s.id) || !s.title?.trim()) return false;
-      ids.add(s.id);
-      return Array.isArray(s.paragraphIds) && s.paragraphIds.every((id) => byId.has(id));
-    });
-    if (valid) {
-      return {
-        outline: provided.map((s) => ({ id: s.id, title: s.title.trim() })),
-        members: new Map(
-          provided.map((s) => [s.id, s.paragraphIds.map((id) => byId.get(id)!)]),
-        ),
-      };
-    }
-  }
-  const id = sectionIdAt(0);
-  return {
-    outline: [{ id, title: baseName(fileName) }],
-    members: new Map([[id, paragraphs]]),
-  };
-}
-
-/**
- * 목차 나누기는 아직 합의 전이라(docs/plans/sections.md) 나눠 주는 곳이 없다.
- * A가 넣으면 여기서 받아 온다. null이면 정리본 전체를 단원 하나로 검사한다.
- */
-async function fetchProvidedSections(): Promise<ProvidedSection[] | null> {
-  return null;
-}
-
 // ---------------------------------------------------------------------------
 // 검사 한 번의 정보 (이 탭의 메모리에만 둔다. 원본 파일은 서버·저장소에 보내지 않는다)
 // ---------------------------------------------------------------------------
@@ -427,8 +431,9 @@ async function fetchProvidedSections(): Promise<ProvidedSection[] | null> {
 interface CheckSession {
   checkId: string;
   outline: OutlineItem[];
-  /** 단원 id → 그 단원의 문단 (빈 문단 포함, 보낼 때 뺀다) */
+  /** 단원 id → 그 단원의 문단 { id, text } (splitSections 결과) */
   members: Map<string, NoteParagraph[]>;
+  /** paragraphs는 정리본 전체 문단(p001부터). PDF/TXT를 Word로 받을 때 쓴다. */
   note: { fileName: string; format: NoteFormat; paragraphs: NoteParagraph[] };
   lecture: { fileName: string; pages: LecturePage[] };
   /** 업로드 때 받은 정리본 원본. Word 메모를 만들 때 넘긴다. 이 탭 메모리에만 있고 서버로 보내지 않는다. */
@@ -500,27 +505,30 @@ async function realStartSession(
   pages: ExtractedPage[],
   lectureName: string,
 ): Promise<{ session: CheckSession; quota: CheckQuota | null }> {
-  const format = noteFormatOf(file.name);
-  const paragraphs = await readNote(file, format);
-  if (!paragraphs.some((p) => p.text.trim() !== "")) {
+  const { format, paragraphs } = await readNote(file);
+  // 계약: 문단이 없으면 splitSections가 빈 목록을 주고, 검사를 시작하지 않고 안내한다.
+  const { outline, sections } = splitSections(paragraphs);
+  if (sections.length === 0 || !paragraphs.some((p) => p.text.trim() !== "")) {
     throw new CheckError(
       "other",
       "정리본에서 글자를 찾지 못했어요. 글자가 들어 있는 파일로 올려 주시겠어요?",
     );
   }
-  const { outline, members } = resolveSections(
-    await fetchProvidedSections(),
-    paragraphs,
-    file.name,
-  );
   // checkId는 서버가 발급한 값만 쓴다. 하루 횟수도 여기서 1 줄어든다.
-  const { checkId, quota } = await requestCheckStart(outline.length);
+  const { checkId, quota } = await requestCheckStart(sections.length);
   return {
     session: {
       checkId,
       outline,
-      members,
-      note: { fileName: file.name, format, paragraphs },
+      members: new Map(
+        sections.map((s) => [s.id, s.paragraphs.map(({ id, text }) => ({ id, text }))]),
+      ),
+      note: {
+        fileName: file.name,
+        format,
+        paragraphs: paragraphs.map(({ id, text }) => ({ id, text })),
+      },
+      // 한 번 만들어 둔 이 객체를 모든 단원 요청에 그대로 쓴다(프롬프트 캐싱). images는 넣지 않는다.
       lecture: { fileName: lectureName, pages: toLecturePages(pages) },
       summaryFile: file,
     },
@@ -528,37 +536,26 @@ async function realStartSession(
   };
 }
 
-/** 정리본 → 문단 (shared/ 공통 함수). */
-async function readNote(file: File, format: NoteFormat): Promise<NoteParagraph[]> {
+/**
+ * 정리본 → 문단 (shared/extractPages.browser의 extractNoteParagraphs, docx·pdf·txt 모두 이 함수 하나).
+ * 문단 ID는 이 함수가 매긴 그대로 쓴다.
+ */
+async function readNote(
+  file: File,
+): Promise<{ format: NoteFormat; paragraphs: OutlinedParagraph[] }> {
   try {
-    if (format === "docx") {
-      const paragraphs = await splitDocxParagraphs(await file.arrayBuffer());
-      return paragraphs.map(({ id, text }) => ({ id, text }));
-    }
-    let text: string;
-    if (format === "txt") {
-      text = await file.text();
-    } else {
-      const result = await extractPages(file);
-      if (result.isScanned) {
-        throw new CheckError(
-          "other",
-          "이 정리본 PDF에서는 글자를 찾지 못했어요. 글자를 선택할 수 있는 PDF나 Word로 올려 주시겠어요?",
-        );
-      }
-      // 쪽 경계는 빈 줄로 이어 문단 경계로 본다.
-      text = result.pages.map((p) => p.text).join("\n\n");
-    }
-    return splitTextParagraphs(text).map(({ id, text }) => ({ id, text }));
+    const { detectNoteFormat, extractNoteParagraphs } = await loadExtractor();
+    const format = detectNoteFormat(file.name);
+    return { format, paragraphs: await extractNoteParagraphs(file) };
   } catch (error) {
-    if (error instanceof CheckError) throw error;
-    throw new CheckError(
-      "other",
+    throw await extractFailure(
+      error,
       "정리본을 읽어 오지 못했어요. 다른 파일로 한 번 더 올려 주시겠어요?",
     );
   }
 }
 
+/** mock·Word 출력용 형식 판정 (실제 검사 요청의 format은 detectNoteFormat 값을 쓴다) */
 function noteFormatOf(fileName: string): NoteFormat {
   const name = fileName.toLowerCase();
   if (name.endsWith(".docx")) return "docx";
@@ -584,17 +581,18 @@ export async function checkSection(checkId: string, sectionId: string): Promise<
 
   if (USE_MOCK) return mockCheckSection(session, sectionId);
 
+  // 계약 문서 "4. 단원 검사"의 body 그대로. outline·lecture는 검사마다 한 번 만든 같은 객체를 쓴다(프롬프트 캐싱).
+  // lecture에는 fileName·pages만 있다. images는 절대 보내지 않는다.
   const body: CheckRequest = {
     checkId,
-    section: { ...section },
-    // 호출마다 같은 내용이어야 한다(프롬프트 캐싱). 복사해서 보낸다.
-    outline: session.outline.map((s) => ({ ...s })),
+    section: { id: section.id, title: section.title },
+    outline: session.outline,
     note: {
       fileName: session.note.fileName,
       format: session.note.format,
-      paragraphs: (session.members.get(sectionId) ?? []).filter((p) => p.text.trim() !== ""),
+      paragraphs: session.members.get(sectionId) ?? [], // 그 단원 문단만 (빈 문단은 서버가 건너뜀)
     },
-    lecture: session.lecture,
+    lecture: { fileName: session.lecture.fileName, pages: session.lecture.pages },
   };
   // 진행 화면이 안내를 먼저 보여 주도록 401에서 바로 옮겨 가지 않는다.
   const data = await postJson("/api/check", body, {
@@ -619,7 +617,7 @@ export async function checkSection(checkId: string, sectionId: string): Promise<
 
 /** 이슈 하나가 맞았는지 평가한다. 계약상 서버 값은 up/down이다. */
 export async function rateIssue(checkId: string, issueId: string, rating: Rating): Promise<void> {
-  if (USE_MOCK) return delay(300);
+  if (FAKE_SAVE_APIS) return delay(300);
   await postJson("/api/rating", {
     checkId,
     issueId,
@@ -641,7 +639,7 @@ export async function saveCheck(
   issues: Issue[],
   accepted: string[],
 ): Promise<void> {
-  if (USE_MOCK) return delay(300);
+  if (FAKE_SAVE_APIS) return delay(300);
   const body: SaveRequest = { checkId, issues, acceptedIssueIds: accepted };
   // Word를 받는 중이므로 로그인 화면으로 옮겨 가지 않고 오류만 던진다.
   await postJson("/api/save", body, { on401: "throw" });
@@ -683,8 +681,10 @@ export async function exportWord(
   const picked = issues.filter((i) => accepted.has(i.id));
   const fileName = `${baseName(summaryFile.name)}_메모.docx`;
   if (USE_MOCK) {
-    await delay(800);
-    return { blob: base64ToBlob(MOCK_DOCX_BASE64, DOCX_MIME), fileName, notFoundCount: 0 };
+    // 실제 PDF/TXT 정리본과 같은 C의 함수로 만든다(메모가 달린 제대로 된 docx). 문단은 이슈에서 만든 예시다.
+    const { buildAnnotatedDocxWithReport } = await import("@/lib/export");
+    const { blob, report } = await buildAnnotatedDocxWithReport(mockNoteParagraphs(issues), picked);
+    return { blob, fileName, notFoundCount: report.notFound.length };
   }
   try {
     return { ...(await buildWordInBrowser(summaryFile, picked)), fileName };
@@ -695,8 +695,8 @@ export async function exportWord(
 }
 
 /**
- * C의 브라우저 Word 함수를 부르는 한 곳. 함수 이름·import가 docs/api-contract.md에 확정되면 여기만 바꾼다.
- * 그때까지는 계약 문서에 있는 lib/export 함수를 쓴다 (jszip이 커서 누를 때만 불러온다).
+ * C의 브라우저 Word 함수(계약 문서 "브라우저에서 부르기" 예시대로 lib/export를 동적 import).
+ * jszip이 커서 누를 때만 불러온다.
  * docx는 원본에 메모만 달고, PDF/TXT는 정리본 전체 문단으로 새 docx를 만들어 메모를 단다.
  */
 async function buildWordInBrowser(
@@ -709,18 +709,18 @@ async function buildWordInBrowser(
     const { blob, report } = await annotateDocxWithReport(await summaryFile.arrayBuffer(), issues);
     return { blob, notFoundCount: report.notFound.length };
   }
-  // 검사할 때 나눈 문단을 그대로 쓴다(같은 파일이면). 없으면 같은 공통 함수로 다시 나눈다.
+  // 검사할 때 받은 정리본 전체 문단을 그대로 쓴다(문단 ID가 검사 때와 같다). 없으면 같은 함수로 다시 읽는다.
   const paragraphs =
     current && current.summaryFile === summaryFile
       ? current.note.paragraphs
-      : await readNote(summaryFile, format);
+      : (await readNote(summaryFile)).paragraphs;
   const { blob, report } = await buildAnnotatedDocxWithReport(paragraphs, issues);
   return { blob, notFoundCount: report.notFound.length };
 }
 
 /** 서비스 전반 피드백을 보낸다. */
 export async function sendFeedback(checkId: string | null, text: string): Promise<void> {
-  if (USE_MOCK) return delay(300);
+  if (FAKE_SAVE_APIS) return delay(300);
   await postJson("/api/feedback", { checkId, message: text });
 }
 
@@ -903,7 +903,7 @@ function buildMockSections(): { id: string; title: string; issues: Issue[] }[] {
 //   section_retry_limit 2번째 단원(&fail=n)에서 429. 늘 실패, 그 단원만 검사 불가
 //   claude_upstream_error 2번째 단원(&fail=n)에서 502. 처음 2번(첫 검사 + 자동 재시도) 실패 → "다시 검사"는 성공
 //   claude_refused     2번째 단원(&fail=n)에서 422. 늘 실패, 그 단원만 "검사할 수 없었어요"
-//   check_expired      2번째 단원(&fail=n)에서 409. 모두 멈춤 → "처음부터 다시 검사"(새로고침 전까지 한 번만 남)
+//   check_expired      2번째 단원(&fail=n)에서 409. 모두 멈춤 → "업로드 화면으로 돌아가기"(새로고침 전까지 한 번만 남)
 //   check_not_found    2번째 단원(&fail=n)에서 404. check_expired와 같음
 type MockErrorCode =
   | "claude_refused"
@@ -1001,7 +1001,7 @@ async function mockCheckSection(session: CheckSession, sectionId: string): Promi
     throwApiError(mockApiError(error), "throw");
   }
   if (error && error !== "unauthorized" && (fail !== null ? Number(fail) : 2) === index + 1) {
-    // 404·409는 "처음부터 다시 검사"(새 checkId)가 성공하는지 보려고 탭에서 한 번만 낸다.
+    // 404·409는 업로드 화면으로 돌아가 다시 시작(새 checkId)한 검사가 성공하는지 보려고 탭에서 한 번만 낸다.
     const once = error === "check_expired" || error === "check_not_found";
     // 몇 번까지 실패할지: 413·422·429는 늘, 503은 검사 하나에 &times=N번(기본 1), 502는 2번, 404·409는 1번
     const limit =
@@ -1048,16 +1048,24 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function base64ToBlob(base64: string, type: string): Blob {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return new Blob([bytes], { type });
-}
-
 const DOCX_MIME =
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
-/** "[예시] mock Word 파일입니다. 실제 검사 결과가 아닙니다." 한 문단짜리 docx */
-const MOCK_DOCX_BASE64 =
-  "UEsDBBQAAAAIACoDil15bjPX7AAAAK0BAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbH2Qy07DMBBFf8XyFsUOLBBCcbrgsQQW5QMse5JYtWcsjxvSv0dpSxeosL6Pc3W7zZKimKFwIDTyVrVSADryAUcjP7evzYMUXC16GwnByAOw3PTd9pCBxZIispFTrflRa3YTJMuKMuCS4kAl2cqKyqizdTs7gr5r23vtCCtgberaIfvuGQa7j1W8LBXwtKNAZCmeTsaVZaTNOQZnayDUM/pflOZMUAXi0cNTyHyzpCj1VcKq/A04595nKCV4EB+21DebwEj9RcVrT26fAKv6v+bKThqG4OCSX9tyIQfMAccU1UVJNuDPfn28u/8GUEsDBBQAAAAIACoDil2b/TfqsQAAACkBAAALAAAAX3JlbHMvLnJlbHONz8FqwzAQBNBfEXuv5eQQQrDsSwjkWtwPENLaFpV2hVZNnb/PJYc49NDrMLxhumFNUd2wSGAysGtaUEiOfaDZwNd4+TiCkmrJ28iEBu4oMPTdJ0ZbA5MsIYtaUyQxsNSaT1qLWzBZaTgjrSlOXJKt0nCZdbbu286o92170OXVgK2prt5AufodqPGe8T82T1NweGb3k5DqHxNvDVCjLTNWA79cvPbPuFlTBN13enOxfwBQSwMEFAAAAAgAKgOKXWW/MjDqAAAAEgEAABEAAAB3b3JkL2RvY3VtZW50LnhtbEXPMUvEMBgG4L/ykd2mOoiUtrf5CxQHcYhJ7BWTfCWJtrcdonDQWwWFUxxudDjO9X5RG/+D5BRcnnf5eF++fNJpBffSuhpNQQ6TlIA0HEVtqoKcn50enBBwnhnBFBpZkJl0ZFLmbSaQ32lpPHRaGZe1BZl632SUOj6VmrkEG2k6rW7QauZdgraiLVrRWOTSudpUWtGjND2mmtWGxMprFLOYTcRGfHkZXhahX12BRn4LF2gFfC+X4W0X3p/GfjH26wRCvw4fKxi28/DwCcN2M3zths0cwvPj2L/+XeU01kXt3mbv7yT9f6f8AVBLAQIUABQAAAAIACoDil15bjPX7AAAAK0BAAATAAAAAAAAAAAAAACAAQAAAABbQ29udGVudF9UeXBlc10ueG1sUEsBAhQAFAAAAAgAKgOKXZv9N+qxAAAAKQEAAAsAAAAAAAAAAAAAAIABHQEAAF9yZWxzLy5yZWxzUEsBAhQAFAAAAAgAKgOKXWW/MjDqAAAAEgEAABEAAAAAAAAAAAAAAIAB9wEAAHdvcmQvZG9jdW1lbnQueG1sUEsFBgAAAAADAAMAuQAAABADAAAAAA==";
+/**
+ * mock Word용 예시 정리본 문단: 이슈의 문단 ID·글자를 그 자리에 두고, 사이는 빈 문단으로 채워 p001부터 잇는다.
+ * (C의 함수는 정리본 전체 문단을 p001부터 순서대로 받아야 한다)
+ */
+function mockNoteParagraphs(issues: Issue[]): NoteParagraph[] {
+  const byId = new Map<string, string>();
+  for (const issue of issues) {
+    if (/^p\d{3,}$/.test(issue.targetParagraphId)) {
+      byId.set(issue.targetParagraphId, issue.targetText);
+    }
+  }
+  const last = Math.max(1, ...[...byId.keys()].map((id) => Number(id.slice(1))));
+  return Array.from({ length: last }, (_, k) => {
+    const id = `p${String(k + 1).padStart(3, "0")}`;
+    const fallback = k === 0 ? "[예시] mock Word 파일입니다. 실제 검사 결과가 아닙니다." : "";
+    return { id, text: byId.get(id) ?? fallback };
+  });
+}

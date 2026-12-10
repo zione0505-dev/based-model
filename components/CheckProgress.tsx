@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import {
-  CHECK_GONE_MSG,
+  CHECK_NOT_FOUND_MSG,
   canRetryManually,
   type CheckErrorKind,
   type SectionInfo,
@@ -42,12 +42,10 @@ interface CheckProgressProps {
   /** 이 시각(ms)까지 "이어서 검사하기"를 누를 수 없다. 확인한 첫 단원도 503이면 1분 */
   resumeBlockedUntil?: number | null;
   /**
-   * 이 checkId를 더 쓸 수 없어(404 check_not_found · 409 check_expired) 모두 멈췄을 때 true.
-   * 안내와 "처음부터 다시 검사"만 보인다.
+   * 이 checkId를 더 쓸 수 없어(404 check_not_found · 409 check_expired · 400 invalid_check_id) 모두 멈췄을 때
+   * 보여 줄 안내 문구. null이면 멈추지 않은 상태. 안내와 "업로드 화면으로 돌아가기"(onBack)만 보인다. 재시도 없음.
    */
-  checkGone?: boolean;
-  /** 올려 둔 파일로 검사를 처음부터 다시 시작한다(오늘 횟수 1회 사용) */
-  onRestart?: () => void;
+  checkGone?: string | null;
 }
 
 // 사용자 탓이 아니라 지금 상황과 할 일을 알려 주는 투로 쓴다.
@@ -66,7 +64,7 @@ const ERROR_MSG: Record<CheckErrorKind, string> = {
   upstream: "잠시 문제가 생겼어요. 다시 검사해 주세요.",
   refused: "이 단원은 검사할 수 없었어요.",
   badRequest: "이 단원을 검사하지 못했어요.",
-  checkGone: CHECK_GONE_MSG,
+  checkGone: CHECK_NOT_FOUND_MSG,
   other: "이 단원을 검사하지 못했어요. 다시 검사해 주세요.",
 };
 
@@ -85,11 +83,11 @@ export default function CheckProgress({
   onResume,
   resuming = false,
   resumeBlockedUntil = null,
-  checkGone = false,
-  onRestart,
+  checkGone = null,
 }: CheckProgressProps) {
+  const gone = checkGone !== null;
   // 로그인이 끝났거나, 서비스를 쓸 수 없거나, 검사 정보를 더 쓸 수 없으면 검사를 멈춘 상태다.
-  const stopped = authExpired || serviceDown || checkGone;
+  const stopped = authExpired || serviceDown || gone;
   const total = sections.length;
   let doneCount = 0;
   let failedCount = 0;
@@ -149,24 +147,22 @@ export default function CheckProgress({
             )}
           </div>
         )}
-        {checkGone && !authExpired && (
+        {gone && !authExpired && (
           <div className="flex flex-col gap-item rounded-card border border-danger p-stack">
             <div className="flex flex-col gap-tight">
               <p role="alert" className="break-keep text-small text-danger">
-                {CHECK_GONE_MSG}
+                {checkGone}
               </p>
               <p className="break-keep text-small text-muted">
-                처음부터 다시 검사하면 오늘 검사 횟수 1회가 쓰여요.
+                올려 둔 파일은 그대로 있어요. 새로 검사하면 오늘 검사 횟수 1회가 쓰여요.
               </p>
             </div>
-            {onRestart && (
-              <button type="button" onClick={onRestart} className="btn-small self-start">
-                처음부터 다시 검사
-              </button>
-            )}
+            <button type="button" onClick={onBack} className="btn-small self-start">
+              업로드 화면으로 돌아가기
+            </button>
           </div>
         )}
-        {serviceDown && !authExpired && !checkGone && (
+        {serviceDown && !authExpired && !gone && (
           <ServiceDownNotice
             // 대기 시각이 바뀌면 새로 그려 남은 시간을 지금부터 센다.
             key={resumeBlockedUntil ?? 0}
@@ -216,9 +212,10 @@ export default function CheckProgress({
         })}
       </ol>
 
-      {!authExpired && (
+      {/* 404·409는 안내 상자의 "업로드 화면으로 돌아가기"만 둔다(같은 일을 하는 버튼이 두 개가 되지 않게) */}
+      {!authExpired && !gone && (
         <div className="flex flex-col gap-item sm:flex-row">
-          {allFinished && failedCount > 0 && doneCount > 0 && !serviceDown && !checkGone && (
+          {allFinished && failedCount > 0 && doneCount > 0 && !serviceDown && (
             <button type="button" onClick={onSkipFailed} className="btn-primary">
               실패한 단원 빼고 결과 보기
             </button>
