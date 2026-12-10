@@ -1,12 +1,16 @@
 // 목차 하나 검사 진입점. 명세: docs/specs/check-claude.md
 import type { CheckSummary, SectionCheckResult } from "../../shared/types";
-import type { ClaudeClient } from "./claudeClient";
-import { CheckInputError, ClaudeOutputParseError } from "./errors";
-import { buildPrompt, PROMPT_VERSION } from "./prompt";
+import type { ClaudeClient, ClaudeRequest, ClaudeResponse } from "./claudeClient";
+import { CheckInputError, ClaudeOutputParseError, ClaudeTimeoutError } from "./errors";
+import {
+  PARSE_MAX_ATTEMPTS,
+  PARSE_RETRY_MIN_REMAINING_MS,
+  REQUEST_TIMEOUT_MS,
+  SECTION_DEADLINE_MS,
+} from "./limits";
+import { buildPrompt, PROMPT_VERSION, promptVersionFor } from "./prompt";
 import { DROP_REASONS, type CheckLog, type CheckSectionInput, type DropReason } from "./types";
 import { isBlank, parseModelOutput, validateItems } from "./validate";
-
-const MAX_ATTEMPTS = 2; // R-C1-23: 파싱 실패 시 1회만 재시도
 
 /** R-C1-01~03. 메시지에 입력 텍스트를 넣지 않는다 */
 function assertInput(input: CheckSectionInput): void {
@@ -19,6 +23,11 @@ function assertInput(input: CheckSectionInput): void {
   if (new Set(ids).size !== ids.length) {
     throw new CheckInputError("정리본 문단 ID가 중복됩니다.");
   }
+  // R-C1-06: 이미지 쪽은 쪽 집합 안에 있고 겹치지 않아야 한다. 형식·크기는 route가 검사한다
+  const imagePages = (input.lecture.images ?? []).map((img) => img.page);
+  const pageSet = new Set(pages.map((p) => p.page));
+  if (imagePages.some((p) => !pageSet.has(p))) throw new CheckInputError("이미지 쪽 번호가 강의록에 없습니다.");
+  if (new Set(imagePages).size !== imagePages.length) throw new CheckInputError("이미지 쪽 번호가 중복됩니다.");
 }
 
 function emptyDropped(): Record<DropReason, number> {
@@ -42,6 +51,9 @@ export async function checkSection(
     optionalSuggestedNulled: 0,
     quoteOver200: 0,
     extraFieldsIgnored: 0,
+    model: null,
+    usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+    images: 0, // R-C1-66: 호출하지 않으면 0
   };
   const result: SectionCheckResult = {
     checkId: input.checkId,
@@ -59,15 +71,11 @@ export async function checkSection(
     return { result, log };
   }
 
-  // R-C1-20, R-C1-23~25: 같은 요청으로 최대 2번. client 오류는 잡지 않고 그대로 전달
+  // R-C1-20, R-C1-23~29: 같은 요청으로 최대 2번, 모든 시도가 목차 예산 하나를 함께 쓴다
   const request = buildPrompt(input);
-  let items: unknown[] | null = null;
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS && items === null; attempt++) {
-    const { text } = await client.complete(request);
-    log.attempts = attempt as 1 | 2;
-    items = parseModelOutput(text);
-  }
-  if (items === null) throw new ClaudeOutputParseError();
+  log.images = request.cachedContext.filter((b) => b.type === "image").length; // R-C1-66
+  log.promptVersion = promptVersionFor(log.images); // R-C1-62
+  const items = await callWithBudget(request, client, log);
 
   const outcome = validateItems(items, {
     sectionId: input.section.id,
@@ -88,4 +96,66 @@ export async function checkSection(
   log.quoteOver200 = outcome.quoteOver200;
   log.extraFieldsIgnored = outcome.extraFieldsIgnored;
   return { result, log };
+}
+
+/**
+ * R-C1-23~29: 목차 예산(SECTION_DEADLINE_MS) 안에서 client를 부르고 issues 배열을 돌려준다.
+ * 경과 시간은 Date.now()로 잰다. 끝나면 예산 타이머를 반드시 지운다 (R-C1-27).
+ */
+async function callWithBudget(request: ClaudeRequest, client: ClaudeClient, log: CheckLog): Promise<unknown[]> {
+  const deadlineAt = Date.now() + SECTION_DEADLINE_MS;
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      // 예산 오류를 먼저 확정한 뒤 abort한다. abort로 client가 reject해도 시간 초과로 본다 (R-C1-29)
+      timedOut = true;
+      reject(new Error("deadline"));
+      controller.abort();
+    }, SECTION_DEADLINE_MS);
+  });
+  deadline.catch(() => {}); // 경주가 없을 때 처리되지 않은 rejection을 남기지 않는다
+
+  try {
+    for (let attempt = 1; attempt <= PARSE_MAX_ATTEMPTS; attempt++) {
+      const remaining = deadlineAt - Date.now();
+      if (attempt > 1 && remaining < PARSE_RETRY_MIN_REMAINING_MS) {
+        throw new ClaudeOutputParseError(1); // R-C1-23: 재시도할 시간이 부족하다
+      }
+      log.attempts = attempt as 1 | 2;
+
+      let response: ClaudeResponse;
+      try {
+        // client가 동기로 throw해도 같은 경로로 처리한다. 늦게 온 결과·오류는 race가 이미 구독해 무시된다
+        const call = new Promise<ClaudeResponse>((resolve) =>
+          resolve(
+            client.complete(request, {
+              timeoutMs: Math.min(REQUEST_TIMEOUT_MS, remaining),
+              signal: controller.signal,
+            }),
+          ),
+        );
+        response = await Promise.race([call, deadline]);
+      } catch (e) {
+        if (timedOut) throw new ClaudeTimeoutError(attempt as 1 | 2, SECTION_DEADLINE_MS);
+        throw e; // R-C1-25
+      }
+
+      // R-C1-64, R-C1-65
+      if (response.usage) {
+        log.usage.inputTokens += response.usage.inputTokens;
+        log.usage.outputTokens += response.usage.outputTokens;
+        log.usage.cacheCreationInputTokens += response.usage.cacheCreationInputTokens;
+        log.usage.cacheReadInputTokens += response.usage.cacheReadInputTokens;
+      }
+      log.model = response.model ?? null;
+
+      const items = parseModelOutput(response.text);
+      if (items !== null) return items;
+    }
+    throw new ClaudeOutputParseError(2); // R-C1-24
+  } finally {
+    clearTimeout(timer);
+  }
 }
