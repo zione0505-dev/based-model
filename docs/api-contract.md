@@ -11,7 +11,7 @@
 - **시험 후(예정)**: Supabase private Storage에 원본을 올리고 서버가 경로로 읽는다. 이때도 `/api/check`의 입력은 텍스트로 유지하고, 추출 함수(`shared/`)를 서버에서 재사용한다.
 
 ### 세부 규칙
-- `checkId`는 브라우저가 검사 시작 시 한 번 만들고, 모든 목차 호출과 save·rating에 같은 값을 쓴다.
+- `checkId`는 `POST /api/check/start`가 발급한다. 검사 시작 시 한 번 받아 모든 목차 호출과 save·rating에 같은 값을 쓴다.
 - 이슈 `id`는 목차 id를 앞에 붙여 목차 간에 겹치지 않게 한다 (예: `s01-1`).
 - 문단 ID는 최소 3자리로 0을 채운다 (`p001` … `p999`, 그다음은 `p1000`).
 - 메모를 달 때 `targetParagraphId` 문단의 텍스트가 `targetText`와 다르면 메모를 달지 않고 사용자에게 알린다.
@@ -28,11 +28,96 @@
 - **본인만 열람**: Supabase Auth + RLS로 막는다. 저장 표마다 `user_id`를 두고, `user_id = auth.uid()`인 행만 읽고 쓰게 한다.
 - `user_id`는 서버가 로그인 세션에서 정한다. 요청 본문으로 받지 않는다.
 - **로그인 필수 API**: `/api/check`, save, rating, feedback은 로그인한 사용자만 부를 수 있다. 로그인하지 않으면 `401`을 돌려준다. `/api/check`까지 막는 이유는 Claude API 비용이 나가는 곳이기 때문이다.
-- **하루 검사 횟수 제한**: `/api/check`에 사용자별 하루 검사 횟수 제한을 둔다. 횟수는 [미정]이다. 한 번 검사할 때 목차 수만큼 호출하므로 호출 수가 아니라 `checkId` 개수로 센다. 한도를 넘으면 `429`를 돌려준다.
+- **하루 검사 횟수 제한**: `/api/check`가 아니라 `POST /api/check/start`에서 센다. 사용자별 하루 5회(한국 시간 자정 기준)이며, 한 번 검사할 때 목차 수만큼 호출하므로 호출 수가 아니라 발급한 `checkId` 개수로 센다. 하루 횟수를 넘으면 `/api/check/start`가 `429`로 거절한다. DB 표 `unlimited_users`에 있는 사용자(팀원)는 제한하지 않는다.
 - **코드 위치**: 로그인 로직은 `lib/auth/`(C), 로그인 화면은 `app/login/`(기능 C, 디자인 B)에 둔다.
 - **개발용 로그인 건너뛰기**: `NODE_ENV !== "production"`이고 `NEXT_PUBLIC_USE_MOCK === "1"`일 때만 proxy가 `/check`·`/results` 로그인 검사를 건너뛴다. 배포(`next build`/`next start`)에서는 mock 값이 들어가 있어도 항상 로그인을 검사한다.
 
-오류 응답은 공통으로 `{ "error": string }`이며 상태 코드는 4xx/5xx를 쓴다.
+오류 응답은 공통으로 `{ "error": string, "code": string }`이며 상태 코드는 4xx/5xx를 쓴다. 화면은 상태 코드와 `code`로 판단하고 `error`(사람이 읽는 설명)는 그대로 쓰지 않는다. 코드 목록은 아래 "검사 흐름과 오류 코드".
+
+---
+
+## 검사 흐름과 오류 코드 — 정리 C
+
+### 전체 흐름
+
+```
+① 파일 선택 → 텍스트 추출·목차 나누기                    브라우저 (shared/, A)
+② POST /api/check/start { sectionCount }                C  ← 하루 횟수는 여기서만 1 차감
+     → { checkId, remaining, limit }
+③ 목차마다 POST /api/check { checkId, section, ... }     A  ← 서버: requireUser → verifyCheck → 검사
+     첫 목차는 단독, 응답 뒤 나머지를 동시에. 실패한 목차는 같은 checkId로 다시 보낸다 (횟수 차감 없음)
+④ 목차별 결과 합치기 (중복 제거, summary 다시 세기)        브라우저
+⑤ Word 메모 출력 — lib/export, 서버 호출 없음             브라우저 (C)
+⑥ POST /api/save { checkId, issues, acceptedIssueIds }   C
+   (평가 POST /api/rating, 피드백 POST /api/feedback도 같은 checkId)
+```
+
+- `checkId`는 ②에서 받은 값만 쓴다. 브라우저가 직접 만들지 않는다 (`lib/client/api.ts`의 `newCheckId()`는 ② 호출로 바꿔야 한다 — B).
+- ③에서 4xx(401 제외)가 나오면 재시도하지 않는다. `check_not_found`·`invalid_check_id`·`check_expired`면 ②부터 다시 시작한다(하루 횟수 1 차감).
+- 단원 하나당 `/api/check`는 **재시도 포함 최대 3번**이다. 4번째는 `429 section_retry_limit`. 그래서 브라우저 자동 재시도(1번) + "다시 검사" 버튼(1번)까지 쓸 수 있다.
+- `checkId`는 발급 후 **24시간** 동안만 쓸 수 있다. 지나면 `/api/check`가 `409 check_expired`를 돌려준다.
+- 원본 파일은 어느 단계에서도 서버로 보내지 않는다. ③에는 목차 단위 텍스트만, ⑥에는 200자 이내로 자른 인용만 간다.
+
+### 오류 코드
+
+body는 `{ "error": string, "code": string }`이다. 429만 `remaining`, `resetAt`이 더 붙는다.
+
+| 상태 | `code` | API | 언제 | 화면 처리 |
+|---|---|---|---|---|
+| 401 | `unauthorized` | 모든 로그인 필수 API | 로그인 안 함·세션 만료 | 로그인 화면으로. 재시도하지 않는다 |
+| 500 | `auth_not_configured` | 모든 로그인 필수 API | 서버에 Supabase 환경변수 없음 | "잠시 뒤 다시" 안내 |
+| 400 | `too_many_sections` | start | `sectionCount`가 1~30 정수가 아님 | 목차를 30개 이하로 (보통 `splitSections`가 이미 맞춘다) |
+| 429 | `daily_limit` | start | 오늘(한국 시간) 이미 5회 시작함 | `resetAt` 시각(다음 한국 자정)을 보여 준다. 재시도하지 않는다 |
+| 500 | `db_error` | start, check | DB 오류 | 1번까지 재시도 |
+| 400 | `invalid_check_id` | check | `checkId`가 start에서 받은 형식(UUID)이 아님 | 검사를 처음부터 다시 시작 |
+| 400 | `invalid_section` | check | `section.id`가 `s01` 형식이 아님 | 재시도하지 않음 (요청 만드는 코드 버그) |
+| 404 | `check_not_found` | check | 없는 `checkId`이거나 남의 `checkId` (둘을 구분하지 않는다) | 검사를 처음부터 다시 시작 |
+| 409 | `check_expired` | check | `checkId`를 발급한 지 24시간이 지남 | 검사를 처음부터 다시 시작 |
+| 400 | `section_out_of_range` | check | 목차 번호가 start 때 등록한 `sectionCount`보다 큼 | 재시도하지 않음 |
+| 400 | `outline_mismatch` | check | `outline` 길이가 등록한 `sectionCount`와 다름 | 재시도하지 않음 |
+| 429 | `section_retry_limit` | check | 이 단원을 이미 3번 호출함 (재시도 포함) | 그 단원만 실패로 표시, "다시 검사" 버튼을 숨긴다 |
+
+- 400·404·409·429(check)는 `verifyCheck`가 돌려준다. 형식 오류·범위 밖·만료·없는 검사는 호출 횟수를 올리지 않고, 확인을 통과한 호출만 1번으로 센다(그 뒤 검사 엔진이 실패해도 센다).
+- 검사 엔진 자체의 오류(Claude 거절·시간 초과 등)와 그 `code`는 A가 정의한다 (`POST /api/check` 절).
+
+## POST /api/check/start — 담당 C
+
+검사를 시작하고 `checkId`를 발급한다. 로그인 필수. 요청 타입 `CheckStartRequest`, 응답 타입 `CheckStartResponse` (`shared/types.ts`).
+
+요청
+```json
+{ "sectionCount": 12 }
+```
+응답 200
+```json
+{ "checkId": "6f1c…-uuid", "remaining": 3, "limit": 5 }
+```
+- `remaining`은 이번 발급까지 반영한 오늘 남은 횟수다. `unlimited_users`에 있는 사용자는 `remaining`과 `limit`이 `null`이다.
+
+응답 429
+```json
+{ "error": "오늘 검사 횟수(5회)를 모두 썼습니다.", "code": "daily_limit", "remaining": 0, "resetAt": "2026-12-10T15:00:00.000Z" }
+```
+- `resetAt`은 다음 한국 시간 자정(UTC로 표기)이다.
+
+동작
+- 순서: `requireUser` → `sectionCount` 확인(1~30 정수) → 로그인 사용자 세션(publishable key)으로 Postgres 함수 `start_check(p_section_count)` 한 번 호출.
+- `start_check()`가 오늘 횟수 세기와 `checks` 행 넣기를 한 트랜잭션에서 한다. 같은 사용자의 호출은 advisory lock으로 한 줄로 세우므로, 두 탭에서 동시에 눌러도 6회째가 들어가지 않는다.
+- `start_check()`는 `SECURITY DEFINER`이고 `authenticated`만 실행할 수 있다. 사용자·한도(5)·무제한 여부는 인자로 받지 않고 함수 안에서 `auth.uid()`와 `unlimited_users`로 정한다. 그래서 사용자가 브라우저에서 직접 불러도 자기 횟수만 줄어든다. `checks`에 행을 직접 넣거나 지울 수는 없다(권한).
+- 서버 전용 secret key(`sb_secret_…`)는 쓰지 않는다 (팀 규칙).
+
+## DB (Supabase) — 담당 C
+
+- 스키마: `supabase/migrations/20261210000000_checks_quota.sql`. Supabase 대시보드 → SQL Editor에서 한 번 실행한다.
+  - 그다음 `20261210010000_functions_search_path.sql`을 실행한다. `start_check`·`use_check_section`을 `search_path = ''`, 스키마를 붙인 이름(`public.`·`auth.`·`pg_catalog.`)으로 다시 만든다. 이미 실행한 파일은 고치지 않고 새 파일을 추가한다.
+  - `tests/db-functions.test.ts`가 두 파일을 PGlite에서 실행해 함수 동작과 search_path 고정을 확인한다 (운영 DB 접속 없음).
+- 표: `checks`, `issues`, `ratings`, `feedback`, `events`, `check_section_calls`, `unlimited_users`. 모두 RLS를 켠다.
+  - `checks`~`events`: `user_id = auth.uid()`인 행만 접근한다. `issues`·`ratings`·`feedback`·`events`·`check_section_calls`는 `(check_id, user_id)`로 `checks`를 참조해서 남의 검사에 행을 붙일 수 없다.
+  - `checks`·`check_section_calls`: 사용자는 읽기만 한다(`checks`는 `summary`·`saved_at` 수정 가능). 쓰기는 `start_check()`·`use_check_section()`만 한다.
+  - `unlimited_users`: 사용자는 읽기·쓰기 모두 못 한다. 팀원은 C가 SQL Editor에서 넣는다 (마이그레이션 파일 주석에 예시 SQL).
+- 함수: `start_check(p_section_count)` — 하루 5회 세기 + `checks` 넣기. `use_check_section(p_check_id, p_section_id, p_outline_length)` — 본인·24시간·범위 확인 + 단원 호출 수 기록(최대 3). 둘 다 `SECURITY DEFINER`, `authenticated`만 실행, 함수 안에서 `auth.uid()`만 쓴다.
+- `issues.source_quote`, `issues.target_text`는 200자(글자 단위, `char_length`) 제한이 걸려 있다. 서버에서 자를 때도 코드 포인트 단위(`Array.from(s).slice(0, 200).join("")`)로 자른다. JS의 `s.length`·`slice`는 이모지를 2자로 세어 DB와 어긋난다.
+- 서버 환경변수는 추가로 필요 없다. 지금까지의 `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`만 쓴다.
 
 ---
 
@@ -40,7 +125,16 @@
 
 목차 하나를 동기 방식으로 검사한다. 요청 타입은 `CheckRequest`, 응답 타입은 `SectionCheckResult`이다.
 
-로그인 필수 API이며, 로그인하지 않으면 `401`, 하루 검사 횟수를 넘으면 `429`를 돌려준다(위의 "로그인과 권한" 참고).
+로그인 필수 API이며, 로그인하지 않으면 `401`을 돌려준다. 하루 검사 횟수는 `/api/check/start`에서 막으므로 이 API는 `429`를 쓰지 않는다(위의 "로그인과 권한" 참고).
+
+핸들러 맨 앞(입력 검사·Claude 호출보다 먼저)에서 로그인과 `checkId`를 확인한다. `verifyCheck`는 C가 `lib/db/checks.ts`에 둔다.
+
+```ts
+const auth = await requireUser();                       // lib/auth/require-user
+if (!auth.ok) return auth.response;                     // 401 unauthorized
+const check = await verifyCheck(body.checkId, body.section.id, { auth, outlineLength: body.outline.length });
+if (!check.ok) return check.response;                   // 400·404·409·429·500 (아래 오류 코드 표)
+```
 
 요청
 ```json

@@ -10,19 +10,30 @@ import { NextResponse } from "next/server";
 import { hasSupabaseEnv } from "./env";
 import { createSupabaseServerClient } from "./server";
 
+/** API 공통 오류 body. 화면은 상태 코드와 code로 판단하고, error는 사람이 읽는 설명이다. */
+export interface ApiErrorBody {
+  error: string;
+  code: string;
+}
+
+export type AuthedUser = { user: User; supabase: SupabaseClient };
+
 export type RequireUserResult =
-  | { ok: true; user: User; supabase: SupabaseClient }
-  | { ok: false; response: NextResponse<{ error: string }> };
+  | ({ ok: true } & AuthedUser)
+  | { ok: false; response: NextResponse<ApiErrorBody> };
 
 export async function requireUser(): Promise<RequireUserResult> {
   if (!hasSupabaseEnv()) {
-    return { ok: false, response: NextResponse.json({ error: "서버 인증 설정이 없습니다." }, { status: 500 }) };
+    return { ok: false, response: NextResponse.json(
+        { error: "서버 인증 설정이 없습니다.", code: "auth_not_configured" },
+        { status: 500 },
+      ) };
   }
   const supabase = await createSupabaseServerClient();
   // getUser()는 Auth 서버에 토큰을 직접 확인한다 (쿠키 값만 믿지 않는다)
   const { data, error } = await supabase.auth.getUser();
   if (error || !data.user) {
-    return { ok: false, response: NextResponse.json({ error: "로그인이 필요합니다." }, { status: 401 }) };
+    return { ok: false, response: NextResponse.json({ error: "로그인이 필요합니다.", code: "unauthorized" }, { status: 401 }) };
   }
   return { ok: true, user: data.user, supabase };
 }

@@ -70,7 +70,7 @@ describe("requireUser (API용)", () => {
     expect(auth.ok).toBe(false);
     if (!auth.ok) {
       expect(auth.response.status).toBe(401);
-      expect(await auth.response.json()).toEqual({ error: "로그인이 필요합니다." });
+      expect(await auth.response.json()).toEqual({ error: "로그인이 필요합니다.", code: "unauthorized" });
     }
   });
 
