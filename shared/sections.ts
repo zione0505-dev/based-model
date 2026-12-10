@@ -129,7 +129,7 @@ function candidateOf(p: OutlinedParagraph, index: number): Candidate | null {
 
 /** R-S-34: 한 줄이 번호 패턴 후보인지. splitSections와 같은 candidateOf를 쓴다 */
 export function isHeadingLine(line: string): boolean {
-  const p: OutlinedParagraph = { id: "", text: line, isEmpty: /^\s*$/.test(line), outlineLevel: null };
+  const p: OutlinedParagraph = { id: "", text: line, isEmpty: /^\s*$/.test(line), outlineLevel: null, inTable: false };
   return candidateOf(p, 0) !== null;
 }
 
@@ -179,8 +179,9 @@ function pickHeadings(cands: Candidate[]): number[] {
 }
 
 /**
- * R-S-23~25·R-S-33: ps[from..to) 중 exclude를 뺀 문단에서, 순위가 minRank보다 큰 군 중 기준 군을 골라
+ * R-S-23~25·R-S-33·R-S-39: ps[from..to) 중 exclude를 뺀 문단에서, 순위가 minRank보다 큰 군 중 기준 군을 골라
  * 그 제목 문단 위치(절대 인덱스)와 순위를 돌려준다. 없으면 null.
+ * R-S-39: 먼저 Word 표 셀 안 문단을 빼고 고르고, 기준 군이 없을 때만 표 안 후보까지 넣어 다시 고른다.
  */
 function patternHeadings(
   ps: readonly OutlinedParagraph[],
@@ -189,9 +190,23 @@ function patternHeadings(
   minRank: number,
   exclude: number,
 ): { rank: number; indices: number[] } | null {
+  return (
+    familyHeadings(ps, from, to, minRank, exclude, false) ?? familyHeadings(ps, from, to, minRank, exclude, true)
+  );
+}
+
+function familyHeadings(
+  ps: readonly OutlinedParagraph[],
+  from: number,
+  to: number,
+  minRank: number,
+  exclude: number,
+  includeTable: boolean,
+): { rank: number; indices: number[] } | null {
   const byRank = new Map<number, Candidate[]>();
   for (let i = from; i < to; i++) {
     if (i === exclude) continue;
+    if (!includeTable && ps[i].inTable) continue;
     const c = candidateOf(ps[i], i);
     if (!c || c.rank <= minRank) continue;
     const list = byRank.get(c.rank) ?? [];
