@@ -66,12 +66,14 @@ body는 `{ "error": string, "code": string }`이다. 429만 `remaining`, `resetA
 |---|---|---|---|---|
 | 401 | `unauthorized` | 모든 로그인 필수 API | 로그인 안 함·세션 만료 | 로그인 화면으로. 재시도하지 않는다 |
 | 500 | `auth_not_configured` | 모든 로그인 필수 API | 서버에 Supabase 환경변수 없음 | "잠시 뒤 다시" 안내 |
+| 413 | `payload_too_large` | save, rating, feedback | 요청 본문이 4MB(4 MiB)를 넘음 | 재시도하지 않음 (요청 만드는 코드 확인) |
+| 400 | `invalid_request` | save, rating, feedback | JSON이 아니거나 필드 형식이 틀림 (`error`에 어느 필드인지 적힌다) | 재시도하지 않음 (요청 만드는 코드 버그) |
 | 400 | `too_many_sections` | start | `sectionCount`가 1~30 정수가 아님 | 목차를 30개 이하로 (보통 `splitSections`가 이미 맞춘다) |
 | 429 | `daily_limit` | start | 오늘(한국 시간) 이미 5회 시작함 | `resetAt` 시각(다음 한국 자정)을 보여 준다. 재시도하지 않는다 |
-| 500 | `db_error` | start, check | DB 오류 | 1번까지 재시도 |
-| 400 | `invalid_check_id` | check | `checkId`가 start에서 받은 형식(UUID)이 아님 | 검사를 처음부터 다시 시작 |
+| 500 | `db_error` | start, check, save, rating, feedback | DB 오류 | 1번까지 재시도 |
+| 400 | `invalid_check_id` | check, save, rating, feedback | `checkId`가 start에서 받은 형식(UUID)이 아님 | 검사를 처음부터 다시 시작 |
 | 400 | `invalid_section` | check | `section.id`가 `s01` 형식이 아님 | 재시도하지 않음 (요청 만드는 코드 버그) |
-| 404 | `check_not_found` | check | 없는 `checkId`이거나 남의 `checkId` (둘을 구분하지 않는다) | 검사를 처음부터 다시 시작 |
+| 404 | `check_not_found` | check, save, rating, feedback | 없는 `checkId`이거나 남의 `checkId` (둘을 구분하지 않는다) | 검사를 처음부터 다시 시작 |
 | 409 | `check_expired` | check | `checkId`를 발급한 지 24시간이 지남 | 검사를 처음부터 다시 시작 |
 | 400 | `section_out_of_range` | check | 목차 번호가 start 때 등록한 `sectionCount`보다 큼 | 재시도하지 않음 |
 | 400 | `outline_mismatch` | check | `outline` 길이가 등록한 `sectionCount`와 다름 | 재시도하지 않음 |
@@ -179,34 +181,79 @@ if (!check.ok) return check.response;                   // 400·404·409·429·5
 
 ## POST /api/save — 담당 C
 
-브라우저에서 합친 검사 결과와 사용자가 선택한 이슈를 저장한다. 요청 타입은 `SaveRequest`이다.
+브라우저에서 합친 검사 결과와 사용자가 선택한 이슈를 저장한다. 요청 타입은 `SaveRequest`이다. 코드: `app/api/save/route.ts`, `lib/db/save.ts`.
 
 저장 규칙
 - `sourceQuote`와 `targetText`는 **200자 이내로 잘라서** 저장한다. 자르는 일은 서버가 저장 직전에 한다(클라이언트 값을 믿지 않는다).
-- 강의록과 정리본 **원문 전체는 저장하지 않는다**. 원본 파일도 저장하지 않는다.
-- 저장한 결과는 **본인만 볼 수 있다**. 위의 "로그인과 권한"을 따른다.
+  - 글자는 코드 포인트 단위로 센다(`[...s].slice(0, 200).join("")`, DB `char_length`와 같다). 이모지가 반으로 잘리지 않는다. 다만 여러 코드 포인트로 된 이모지(가족 이모지·피부색 등)는 200번째 글자에서 모양이 나뉠 수 있다.
+- 강의록과 정리본 **원문 전체는 저장하지 않는다**. 원본 파일도 저장하지 않는다. 이슈마다 정해진 칸만 저장하고, 요청에 다른 필드가 끼어 와도 버린다.
+  - `reason`·`suggestedText`는 2000자, `id`·`section`·`concept`·`targetParagraphId`는 200자를 넘으면 `400 invalid_request`로 거절한다. 한 번에 이슈는 500개까지.
+- 저장한 결과는 **본인만 볼 수 있다**. 위의 "로그인과 권한"을 따른다. 로그인 사용자 세션 + RLS로만 쓰고 secret key는 쓰지 않는다.
+- **같은 `checkId`로 다시 저장하면** 그 검사의 issues가 이번 요청 내용으로 바뀐다(중복 없음). 이번 issues를 `(check_id, issue_id)` 기준으로 upsert한 뒤 이번 요청에 없는 이전 이슈를 지운다. 지우기를 나중에 하므로 중간에 실패해도 이전 결과가 먼저 사라지지 않는다. `issues: []`로 보내면 그 검사의 이슈를 모두 지운다.
+- 이슈 `id`가 요청 안에서 두 번 나오면 `400 invalid_request`.
+- `acceptedIssueIds`에 있는 이슈는 `accepted = true`로 저장한다. `issues`에 없는 id는 무시한다.
+- 저장하면 `checks.summary`(이번 issues로 다시 센 값)와 `checks.saved_at`도 갱신한다.
 
 요청
 ```json
 { "checkId": string, "issues": Issue[], "acceptedIssueIds": string[] }
 ```
-응답
+요청 예시
+```json
+{
+  "checkId": "6f1c2a9e-3b4d-4c5e-8f60-1a2b3c4d5e6f",
+  "issues": [
+    {
+      "id": "s01-1",
+      "section": "심장 생리",
+      "concept": "심박출량 정의",
+      "category": "essential",
+      "reason": "강의록 12쪽의 정의가 정리본에 없다.",
+      "sourcePage": 12,
+      "sourceQuote": "심박출량은 1분 동안 심실이 내보내는 혈액의 양이다.",
+      "suggestedText": "심박출량(CO): 1분 동안 심실이 내보내는 혈액량 = 심박수 × 1회 박출량",
+      "targetParagraphId": "p014",
+      "targetText": "심박출량은 심박수와 1회 박출량의 곱이다."
+    }
+  ],
+  "acceptedIssueIds": ["s01-1"]
+}
+```
+응답 200
 ```json
 { "ok": true }
 ```
+오류 예시 (남의 `checkId`)
+```json
+{ "error": "검사를 찾을 수 없습니다.", "code": "check_not_found" }
+```
+- 오류: `401 unauthorized`, `413 payload_too_large`, `400 invalid_request`·`invalid_check_id`, `404 check_not_found`, `500 db_error`.
 
 ## POST /api/rating — 담당 C
 
-이슈별 정확도를 평가한다.
+이슈별 정확도를 평가한다. 코드: `app/api/rating/route.ts`.
+
+- 이슈 하나에 평가 하나. 같은 `checkId` + `issueId`로 다시 보내면 **덮어쓴다**(`ratings`의 `(user_id, check_id, issue_id)` 기준 upsert).
+- 본인 검사여야 한다(남의 `checkId`는 `404 check_not_found`). 이슈를 저장(`/api/save`)하기 전에도 평가할 수 있다.
+- `issueId`는 1~200자 문자열, `rating`은 `"up"` 또는 `"down"`이다. 화면의 "맞음/틀림"은 `lib/client/api.ts`가 `up`/`down`으로 바꿔 보낸다.
 
 요청
 ```json
 { "checkId": string, "issueId": string, "rating": "up" | "down" }
 ```
-응답
+요청 예시
+```json
+{ "checkId": "6f1c2a9e-3b4d-4c5e-8f60-1a2b3c4d5e6f", "issueId": "s01-1", "rating": "down" }
+```
+응답 200
 ```json
 { "ok": true }
 ```
+오류 예시 (`rating` 값이 틀림)
+```json
+{ "error": "rating은 \"up\" 또는 \"down\"이어야 합니다.", "code": "invalid_request" }
+```
+- 오류: `401 unauthorized`, `413 payload_too_large`, `400 invalid_request`·`invalid_check_id`, `404 check_not_found`, `500 db_error`.
 
 ## POST /api/export — 담당 C · MVP 미사용
 
@@ -249,13 +296,25 @@ PDF/TXT 정리본은 `annotateDocxWithReport` 대신 `buildAnnotatedDocxWithRepo
 
 ## POST /api/feedback — 담당 C
 
-서비스 전반 피드백을 받는다.
+서비스 전반 피드백을 받는다. 코드: `app/api/feedback/route.ts`.
+
+- `checkId`는 비워도 된다(`null` 또는 생략). 넣으면 본인 검사여야 한다(남의 `checkId`는 `404 check_not_found`).
+- `message`는 1~2000자(코드 포인트 단위, 공백만 있으면 거절). 보낼 때마다 새 행으로 쌓인다.
 
 요청
 ```json
 { "checkId": string | null, "message": string }
 ```
-응답
+요청 예시
+```json
+{ "checkId": "6f1c2a9e-3b4d-4c5e-8f60-1a2b3c4d5e6f", "message": "2단원 지적 중 하나가 정리본에 이미 있는 내용이었어요." }
+```
+응답 200
 ```json
 { "ok": true }
 ```
+오류 예시 (빈 `message`)
+```json
+{ "error": "message는 1~2000자여야 합니다.", "code": "invalid_request" }
+```
+- 오류: `401 unauthorized`, `413 payload_too_large`, `400 invalid_request`·`invalid_check_id`, `404 check_not_found`, `500 db_error`.
