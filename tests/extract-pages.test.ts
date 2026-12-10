@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { splitDocxOutline, splitTextOutline } from "../shared/paragraphs";
+import { splitSections } from "../shared/sections";
 import { makeFixtureDocx } from "./helpers/docx-fixture";
 import { fileOf, makePdf, type PdfPageSpec } from "./helpers/pdf-fixture";
 
@@ -144,6 +145,10 @@ describe("4.1 공통", () => {
     expect(s).not.toMatch(/pdfjs-dist/);
     expect(s).not.toMatch(/from\s+["']node:|import\(\s*["']node:|require\(/);
     expect(s).not.toMatch(/\bwindow\.|\bdocument\.|new\s+Worker\b|\bself\./);
+  });
+
+  it("R-E-02·48: 정리본 PDF 제목 줄 판정은 sections.ts의 isHeadingLine을 쓴다", () => {
+    expect(src("shared/extractPages.ts")).toMatch(/import\s*\{[^}]*\bisHeadingLine\b[^}]*\}\s*from\s*["']\.\/sections["']/);
   });
 
   it("R-E-03: 브라우저 진입점과 브라우저 로더는 node: 모듈을 쓰지 않는다", () => {
@@ -463,6 +468,99 @@ describe("4.5 notePagesToText", () => {
   it("R-E-44·45: 위로 0.5×h 이하로 올라가면 같은 문단", async () => {
     const { notePagesToText } = await core();
     expect(notePagesToText([[line("a", 800), line("b", 805)]])).toBe("a\nb");
+  });
+
+  // R-E-48 (2026-12-10 추가). 정리본 형식만 흉내 낸 더미 글자. 평소 줄 간격 14
+  it("R-E-48: 평소 간격으로 붙은 쪽 중간 제목 줄은 앞뒤 빈 줄로 혼자 한 문단", async () => {
+    const { notePagesToText } = await core();
+    const page = [line("가가", 800), line("나나", 786), line("II. 가나", 772), line("다다", 758), line("라라", 744)];
+    expect(notePagesToText([page])).toBe("가가\n나나\n\nII. 가나\n\n다다\n라라");
+  });
+
+  it("R-E-48: 쪽 첫 줄·마지막 줄이 제목 줄이면 빈 줄이 겹치지 않는다", async () => {
+    const { notePagesToText } = await core();
+    const p1 = [line("I. 가", 800), line("가가", 786), line("나나", 772), line("II. 나", 758)];
+    const p2 = [line("1. 다", 800), line("다다", 786)];
+    expect(notePagesToText([p1, p2])).toBe("I. 가\n\n가가\n나나\n\nII. 나\n\n1. 다\n\n다다");
+  });
+
+  it("R-E-48: 큰 간격(R-E-43)과 겹쳐도 빈 줄은 하나", async () => {
+    const { notePagesToText } = await core();
+    // 간격 14, 14, 40, 14 → 평소 14
+    const page = [line("가가", 800), line("나나", 786), line("다다", 772), line("II. 가", 732), line("라라", 718)];
+    expect(notePagesToText([page])).toBe("가가\n나나\n다다\n\nII. 가\n\n라라");
+  });
+
+  it("R-E-48: 제목 줄 두 개가 연달아 있으면 각각 한 문단", async () => {
+    const { notePagesToText } = await core();
+    const page = [line("I. 가", 800), line("1. 나", 786), line("가가", 772), line("나나", 758)];
+    expect(notePagesToText([page])).toBe("I. 가\n\n1. 나\n\n가가\n나나");
+  });
+
+  it("R-E-48: 1) 소제목 줄과 가. 줄도 끊는다", async () => {
+    const { notePagesToText } = await core();
+    const page = [line("가가", 800), line("1) 용어 설명", 786), line("나나", 772), line("가. 가나", 758), line("다다", 744)];
+    expect(notePagesToText([page])).toBe("가가\n\n1) 용어 설명\n\n나나\n\n가. 가나\n\n다다");
+  });
+
+  it("R-E-48: 후보가 아닌 줄(소수, 41자, 마침표 끝, ①·-·>)은 끊지 않는다", async () => {
+    const { notePagesToText } = await core();
+    const texts = ["가가", "1.5배 증가", "2. " + "가".repeat(38), "1. 끝난다.", "① 가", "- 가", "> 가", "나나"];
+    const page = texts.map((t, i) => line(t, 800 - 14 * i));
+    expect(notePagesToText([page])).toBe(texts.join("\n"));
+  });
+
+  it("R-E-48: 평소 간격이 없는 쪽(간격 1개)에서도 적용", async () => {
+    const { notePagesToText } = await core();
+    expect(notePagesToText([[line("가가", 800), line("II. 가", 500)]])).toBe("가가\n\nII. 가");
+  });
+
+  it("R-E-40·48: extractNoteParagraphsWith 결과에서 쪽 중간 제목 줄이 혼자 한 문단", async () => {
+    const { extractNoteParagraphsWith } = await core();
+    const { loader } = fakeLoader([
+      [
+        piece(LONG, 72, 800, { hasEOL: true }),
+        piece("II. 가나", 72, 786, { hasEOL: true }),
+        piece(LONG, 72, 772, { hasEOL: true }),
+        piece("다다", 72, 758),
+      ],
+    ]);
+    const ps = await extractNoteParagraphsWith(loader, fileOf("정리.pdf", PDF_HEAD));
+    expect(ps.map((p) => p.text)).toEqual([LONG, "II. 가나", `${LONG}\n다다`]);
+    expect(ps.map((p) => p.id)).toEqual(["p001", "p002", "p003"]);
+  });
+
+  it("R-E-48 연동: 같은 정리본의 Word식 문단과 PDF식 줄이 같은 outline을 낸다", async () => {
+    const { notePagesToText } = await core();
+    // 대제목 I~III, 중제목 1. (대제목마다 1부터), 소제목 1) + 설명, 그 아래 ①·-·>. 본문은 더미 글자
+    const body = "가".repeat(30);
+    const doc = [
+      "I. 가가",
+      "1. 나나",
+      "1) 다다 " + "라".repeat(45),
+      "① 마마",
+      "- 바바",
+      "2. 사사",
+      body,
+      "II. 아아",
+      "1. 자자",
+      "> 차차",
+      body,
+      "2. 카카",
+      body,
+      "III. 타타",
+      "1. 파파",
+      body,
+      "2. 하하",
+      body,
+    ];
+    // Word: 줄마다 한 문단
+    const word = splitSections(splitTextOutline(doc.join("\n\n")));
+    // PDF: 같은 줄을 평소 간격 14로 붙여 두 쪽에 나눠 담음 (쪽 경계는 II 중간)
+    const toPage = (ts: string[]) => ts.map((t, i) => line(t, 800 - 14 * i));
+    const pdf = splitSections(splitTextOutline(notePagesToText([toPage(doc.slice(0, 9)), toPage(doc.slice(9))])));
+    expect(word.outline.map((o) => o.title)).toEqual(["I. 가가", "II. 아아", "III. 타타"]);
+    expect(pdf.outline).toEqual(word.outline);
   });
 
   it("R-E-40·41: 문단이 쪽을 넘지 않는다", async () => {

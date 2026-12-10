@@ -106,7 +106,7 @@ const { outline, sections } = splitSections(paras);
 | ID | 유형 | 요구사항 |
 |---|---|---|
 | R-E-01 | Ubiquitous | 모듈은 2절의 타입·상수·함수를 해당 파일에서 export해야 한다. |
-| R-E-02 | Ubiquitous | `shared/extractPages.ts`는 `pdfjs-dist`, `node:` 모듈, 브라우저 전용 전역(`window`, `document`, `Worker` 등)을 import하거나 최상위에서 참조하지 않아야 한다. 문단 처리는 `shared/paragraphs.ts`를 쓴다. |
+| R-E-02 | Ubiquitous | `shared/extractPages.ts`는 `pdfjs-dist`, `node:` 모듈, 브라우저 전용 전역(`window`, `document`, `Worker` 등)을 import하거나 최상위에서 참조하지 않아야 한다. 문단 처리는 `shared/paragraphs.ts`를 쓰고, 정리본 PDF의 제목 줄 판정은 `shared/sections.ts`의 `isHeadingLine`을 쓴다(R-E-48). |
 | R-E-03 | Ubiquitous | `shared/extractPages.browser.ts`와 `shared/pdf/loadPdf.browser.ts`는 `node:` 모듈을 import하지 않아야 한다. |
 | R-E-04 | Ubiquitous | 같은 입력이면 항상 완전히 같은 결과를 반환해야 한다. 강의록 텍스트는 프롬프트 캐싱 때문에 한 글자도 달라지면 안 된다. 결과는 시각·난수·호출 횟수·환경(브라우저/Node)에 의존하지 않는다. |
 | R-E-05 | Ubiquitous | 2절의 상수는 2절에 적힌 값을 가져야 한다. |
@@ -152,9 +152,12 @@ const { outline, sections } = splitSections(paras);
 | R-E-42 | Ubiquitous | 한 쪽 안에서 이웃한 두 줄 A(앞)·B(뒤)의 간격은 `dy = A.y − B.y`로 정한다. 그 쪽의 **평소 간격**은 그 쪽에서 `dy > 0`인 간격들의 하위 중앙값이다. 이런 간격이 2개 미만이면 그 쪽에는 평소 간격이 없다. |
 | R-E-43 | When | 평소 간격이 있고 `dy > GAP_RATIO × 평소 간격`이면 시스템은 A와 B 사이에 빈 줄을 넣어야 한다(`\n\n`으로 잇기). |
 | R-E-44 | When | `dy < −LINE_Y_TOLERANCE × h`(줄이 위로 올라감, 예: 다음 단 시작)이면 시스템은 A와 B 사이에 빈 줄을 넣어야 한다. h는 두 줄의 기준 높이이다. |
-| R-E-45 | Ubiquitous | R-E-43·44에 해당하지 않는 이웃 줄은 `\n`으로 이어야 한다(같은 문단 안 줄바꿈). |
+| R-E-45 | Ubiquitous | R-E-43·44·48에 해당하지 않는 이웃 줄은 `\n`으로 이어야 한다(같은 문단 안 줄바꿈). |
 | R-E-46 | If-Then | 정리본 PDF도 R-E-33·34를 따라야 한다(읽을 수 없는 쪽 80% 이상이면 `SCANNED_PDF`, 0쪽이면 `CORRUPT_FILE`). 스캔본이 아니면 읽을 수 없는 쪽의 텍스트도 그대로 쓴다. |
 | R-E-47 | Where | `onProgress`는 R-E-35와 같이 동작해야 한다. |
+| R-E-48 | When | 한 쪽 안의 줄 L이 `isHeadingLine(L.text)`(`docs/specs/sections.md` R-S-34)를 만족하면, 시스템은 L과 바로 앞 줄 사이, L과 바로 뒤 줄 사이를 빈 줄(`\n\n`)로 이어야 한다. 그래서 제목 줄은 앞뒤 간격과 상관없이 혼자 한 문단이 된다(Word에서 제목이 독립 문단인 것과 같게). L이 쪽의 첫 줄·마지막 줄이면 그쪽은 이미 쪽 경계(R-E-41)이다. 이웃한 두 줄 사이 구분자는 R-E-43·44·48 중 하나라도 해당하면 `\n\n` 하나이고, 겹쳐도 빈 줄을 더 넣지 않는다. |
+
+> R-E-48은 2026-12-10 추가분이다. 이유: 쪽 중간의 대제목(예: `II. ○○`)이 앞 본문과 줄 간격이 넓지 않으면 본문 문단의 둘째 줄 이후에 묻혀, 문단 첫 줄만 보는 목차 나누기(R-S-23)에서 빠졌다. 알려진 위험: 줄바꿈된 본문의 다음 줄이 우연히 40자 이하의 번호 표지 줄(예: `2. 단계에서`)이면 그 줄에서 문단이 끊긴다. 글자는 바뀌지 않고 문단 경계만 늘어난다. 글자 크기·굵기는 쓰지 않는다(7절).
 
 ### 4.6 정리본 txt
 
@@ -223,6 +226,7 @@ const { outline, sections } = splitSections(paras);
 | H-06 | `npm run dev`·`npm run build` 뒤 `public/cmaps/`가 생기고 `git status`에 나타나지 않는다. | 터미널 | A | |
 | H-07 | 100쪽 이상 강의록을 아이폰에서 읽어도 탭이 죽지 않고 진행률이 오른다. | 실제 아이폰 | B·C | |
 | H-08 | 폴리필 코드 리뷰 (R-E-80~83) | 코드 리뷰 | C | |
+| H-09 | 같은 정리본의 Word 버전과 PDF 버전이 같은 목차를 낸다(단원 수, 제목 일치). | `npx tsx scripts/compare-outline.ts [폴더]` (기본 `uploads/notes-sample/`, 커밋 안 함). 숫자·일치 여부만 출력 | A | 2026-12-10 수정 전: Word 3 / PDF 5, 제목 0/5 일치 |
 
 ## 6. 테스트 항목 (`tests/extract-pages.test.ts`)
 
@@ -234,6 +238,8 @@ const { outline, sections } = splitSections(paras);
   - 줄 앞뒤 공백 제거와 빈 줄 제외, `\r\n`을 스페이스로
   - 글자 수: 29/30 경계, 코드 포인트 기준(이모지·한글), 공백 제외
   - `notePagesToText`: 쪽 경계, 큰 간격, 위로 올라감, 간격이 2개 미만인 쪽, 빈 쪽 건너뜀
+  - R-E-48 (가짜 정리본 형식, 내용은 더미 글자): 평소 간격으로 붙은 쪽 중간의 `II. 가나` 줄 → 앞뒤 `\n\n`, 혼자 한 문단 / 쪽 첫 줄·마지막 줄이 제목 줄 → 빈 줄이 겹치지 않음 / 큰 간격과 제목 줄이 겹침 → `\n\n` 하나 / 제목 줄 두 개 연달아 → 각각 한 문단 / `1.5배 …`, 41자 줄, 마침표로 끝나는 `1. …` 줄 → 끊지 않음 / `1) 용어 설명`·`가. 가나` 줄도 끊음 / `①`·`-`·`>` 줄 → 끊지 않음 / 간격이 2개 미만인 쪽에서도 적용
+  - R-E-48 연동: 위 줄들로 만든 텍스트를 `splitTextOutline` → `splitSections`에 넣으면, 같은 내용을 문단 배열(Word 흉내)로 넣은 결과와 `outline`이 같다
   - `isScanned`: 0.8 경계(4/5 참, 3/5 거짓), 0쪽
   - `decodeTxt`: BOM, UTF-8 한글, EUC-KR 한글(바이트를 코드로 만듦), CRLF
   - `detectNoteFormat`: 대소문자, 확장자 없음, `.doc`/`.hwp`
@@ -257,6 +263,7 @@ const { outline, sections } = splitSections(paras);
 - OCR(스캔본 글자 인식), 그림 유무 판정(`hasFigure`)
 - 권한 암호만 걸린 PDF는 pdf.js가 그대로 열므로 정상 파일로 처리한다
 - UTF-16 txt, `.doc`·`.hwp`·`.pptx` 등 다른 형식
+- 정리본 PDF에서 글자 크기·굵기로 제목 수준(`outlineLevel`)을 추정하는 일. 이유: 제목과 본문 크기가 같은 정리본이 흔하고, PDF만 제목 방식(R-S-20)으로 가면 번호 패턴으로 나뉘는 Word 버전과 오히려 달라진다. 굵기는 pdf.js 텍스트 정보에 실제 글꼴 이름이 없고, 한글 "가짜 굵게"는 아예 남지 않는다. 비교 진단에서만 참고한다.
 - 회전·세로쓰기 글자, 머리글·바닥글·쪽 번호 제거, 스트림 순서와 읽는 순서가 다른 복잡한 배치
 - 강의록을 프롬프트 문자열로 만드는 일(C 참고 코드의 `lectureToPromptText`): `lib/checker`(A)에서 한다
 - 시험 후 Storage 방식에서 서버가 이 함수를 쓰는 경우: Node 진입점을 재사용할 수 있지만 이번 범위가 아니다
@@ -264,3 +271,4 @@ const { outline, sections } = splitSections(paras);
 ## 8. 변경 이력
 
 - 2026-12-10: 초안. 결정 사항 반영 — 폴리필은 C 방식을 참고해 새로 작성(C 리뷰), `SCANNED_RATIO = 0.8`(강의록·정리본 공통), 브라우저는 일반 빌드 + 폴리필, Node는 legacy 빌드, cmaps는 `predev`/`prebuild` 복사 + `.gitignore`. 계획에서 말한 "간격이 부족할 때 글자 높이로 대신 판단"은 빼고, 간격이 2개 미만인 쪽은 쪽 경계와 위로 올라감에서만 문단을 나누도록 단순화했다(R-E-42).
+- 2026-12-10: 정리본 PDF 제목 줄 분리 R-E-48 추가, R-E-02(제목 줄 판정은 `sections.ts`의 `isHeadingLine`)·R-E-45(48 반영) 문장 수정, 6절 테스트 항목, 5절 H-09(Word·PDF 목차 비교), 7절 범위 밖(글자 크기·굵기) 추가. 승인 대기.

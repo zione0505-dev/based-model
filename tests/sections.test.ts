@@ -4,6 +4,7 @@ import { strToU8, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import { splitDocxOutline, splitTextOutline, type OutlinedParagraph } from "../shared/paragraphs";
 import {
+  isHeadingLine,
   MAX_SECTIONS,
   splitSections,
   type Section,
@@ -94,6 +95,10 @@ const styleDef = (id: string, lvl?: number, isDefault = false): string =>
 // ---------------------------------------------------------------------------
 
 describe("R-S-01 공개 인터페이스", () => {
+  it("R-S-34: isHeadingLine을 export한다", () => {
+    expect(typeof isHeadingLine).toBe("function");
+  });
+
   it("splitSections와 MAX_SECTIONS(30)를 export한다", () => {
     expect(typeof splitSections).toBe("function");
     expect(MAX_SECTIONS).toBe(30);
@@ -278,7 +283,8 @@ describe("R-S-23 패턴 군", () => {
     ["공백 없음: 한글", ["가.정의", "나.분류"]],
     ["공백 없음: 로마 숫자(유니코드)", ["Ⅰ.순환", "Ⅱ.호흡"]],
     ["공백 없음: 로마 숫자(ASCII)", ["I.서론", "II)본론"]],
-    ["공백 있음·없음 섞임", ["1. 심장", "2.혈압", "3) 신장"]],
+    // 2026-12-10: 1.과 1)이 다른 군이 되어 3)을 3.으로 바꿈. ) 섞임은 "R-S-23 군 분리"로 옮김
+    ["공백 있음·없음 섞임", ["1. 심장", "2.혈압", "3. 신장"]],
   ];
   for (const [label, heads] of cases) {
     it(`${label} → 제목으로 나눈다`, () => {
@@ -343,6 +349,55 @@ describe("R-S-23 패턴 군", () => {
   it("제목과 본문이 한 문단에 있어도 첫 줄이 맞으면 제목", () => {
     const r = run(paras("1. 심장\n심장은 펌프다.", "2. 혈압\n혈압은 압력이다."));
     expect(titles(r)).toEqual(["1. 심장", "2. 혈압"]);
+  });
+});
+
+// 2026-12-10 추가: 아라비아 숫자 군을 1.(순위 2)과 1)(순위 4)로 나눔, 한글은 순위 3
+/** 한 줄에 용어와 설명을 함께 쓴 41자 넘는 소제목 첫 줄 (R-S-23 (a)로 후보 아님) */
+const LONG_SUB = "1) " + rep("가", 45);
+
+describe("R-S-23 군 분리 (1.과 1))", () => {
+  it("1.과 1)은 다른 군: 긴 1) 줄 때문에 2)가 중제목 2번 자리를 차지하지 않는다", () => {
+    const r = run(paras("1. A", LONG_SUB, "본문", "2) b", "본문", "2. B", "본문"));
+    expect(titles(r)).toEqual(["1. A", "2. B"]);
+    expect(members(r)).toEqual([range(1, 5), range(6, 7)]);
+  });
+
+  it("1)은 1.이 2개 이상이면 본문으로 남는다", () => {
+    const r = run(paras("1. A", "1) a", "본문", "2) b", "본문", "2. B", "본문"));
+    expect(titles(r)).toEqual(["1. A", "2. B"]);
+    expect(members(r)).toEqual([range(1, 5), range(6, 7)]);
+  });
+
+  it("1.이 1개뿐이고 1)이 2개 이상이면 1)로 나눈다", () => {
+    const r = run(paras("1. 개요", "1) 가", "본문", "2) 나", "본문"));
+    expect(titles(r)).toEqual(["1) 가", "2) 나"]);
+    expect(members(r)).toEqual([range(1, 3), range(4, 5)]);
+  });
+
+  it("한글 군(순위 3)이 1)(순위 4)보다 먼저: 가.·나. 2개 + 1)·2) 2개 → 가.로 나눈다", () => {
+    const r = run(paras("1) a", "본문", "가. A", "본문", "2) b", "나. B", "본문"));
+    expect(titles(r)).toEqual(["가. A", "나. B"]);
+    expect(members(r)).toEqual([range(1, 5), range(6, 7)]);
+  });
+
+  it("괄호 앞 공백(1 ))도 1) 군이다", () => {
+    const r = run(paras("1. A", "1 ) a", "본문", "2 ) b", "2. B", "본문"));
+    expect(titles(r)).toEqual(["1. A", "2. B"]);
+  });
+
+  it("마침표 군과 괄호 군을 섞어 번호를 이어 가지 않는다 (1. 2. 3))", () => {
+    const r = run(withBody("1. 심장", "2.혈압", "3) 신장"));
+    expect(titles(r)).toEqual(["1. 심장", "2.혈압"]);
+    expect(members(r)).toEqual([range(1, 2), range(3, 6)]);
+  });
+
+  it("R-S-41: 로마 숫자 아래 1.·1)이 섞인 긴 목차 → 하위 제목은 1.만", () => {
+    const r = run(
+      paras("I. 가", "1. A", LONG_SUB, rep("가", 4000), "2) b", rep("가", 4000), "2. B", "본문", "II. 나", "본문"),
+    );
+    expect(titles(r)).toEqual(["I. 가 > 1. A", "I. 가 > 2. B", "II. 나"]);
+    expect(members(r)).toEqual([range(1, 6), range(7, 8), range(9, 10)]);
   });
 });
 
@@ -427,6 +482,11 @@ describe("R-S-25 기준 군", () => {
     expect(members(r)[0]).toEqual(range(1, 3));
   });
 
+  it("1.이 2개 이상이면 1)이 여러 개여도 1.로 나눈다", () => {
+    const r = run(paras("1) x", "본문", "2) y", "본문", "1. A", "1) a", "2) b", "3) c", "2. B", "1) d", "2) e"));
+    expect(titles(r)).toEqual(["1. A", "2. B"]);
+  });
+
   it("한글이 먼저 나와도 순위가 작은 아라비아 숫자로 나눈다", () => {
     const r = run(paras("가. 머리", "1. A", "본문", "2. B", "나. 끝"));
     expect(titles(r)).toEqual(["1. A", "2. B"]);
@@ -449,6 +509,124 @@ describe("R-S-26 기준 군이 없음", () => {
   it("빈 문단 뒤 첫 내용 있는 문단을 제목으로", () => {
     const r = run(paras("", "  정리 노트  ", "본문"));
     expect(titles(r)).toEqual(["정리 노트"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6.1절 분량 나누기 (2026-12-10 추가)
+// ---------------------------------------------------------------------------
+
+/** 첫 줄이 label이고 전체 글자 수가 len인 본문 문단 (번호 패턴 없음) */
+const blk = (label: string, len: number): string => `${label}\n${rep("가", len - [...label].length - 1)}`;
+
+describe("R-S-26·35 분량 나누기 기준", () => {
+  it("패턴 없음 8,000자 → 목차 1개 (분량 나누기 안 함)", () => {
+    const r = run(paras(blk("첫", 4000), blk("둘", 4000)));
+    expect(titles(r)).toEqual(["첫"]);
+  });
+
+  it("8,001자 → n=2, t=4000.5: 누적이 t 이상이 된 문단 뒤에서 끊는다", () => {
+    // 2667 + 2667 = 5334 ≥ 4000.5 → [p1, p2], [p3]
+    const r = run(paras(blk("일", 2667), blk("이", 2667), blk("삼", 2667)));
+    expect(members(r)).toEqual([range(1, 2), [pid(3)]]);
+    expect(titles(r)).toEqual(["부분 1/2 · 일", "부분 2/2 · 삼"]);
+  });
+
+  it("12,001자 → n=3", () => {
+    // 1000자 11개 + 1001자 1개, t≈4000.33 → 5개, 5개, 2개
+    const items = [...Array.from({ length: 11 }, (_, i) => blk(`b${i + 1}`, 1000)), blk("b12", 1001)];
+    const r = run(paras(...items));
+    expect(members(r)).toEqual([range(1, 5), range(6, 10), range(11, 12)]);
+    expect(titles(r)).toEqual(["부분 1/3 · b1", "부분 2/3 · b6", "부분 3/3 · b11"]);
+  });
+
+  it("목표 개수는 30개 상한: 6,000자 35개 → n=30, t=7,000 → 2개씩 18개", () => {
+    const items = Array.from({ length: 35 }, (_, i) => blk(`b${i + 1}`, 6000));
+    const r = run(paras(...items));
+    expect(r.sections).toHaveLength(18);
+    expect(members(r)[0]).toEqual(range(1, 2));
+    expect(members(r)[17]).toEqual([pid(35)]);
+    expect(titles(r)[17]).toBe("부분 18/18 · b35");
+  });
+});
+
+describe("R-S-36 문단은 쪼개지 않는다", () => {
+  it("t보다 긴 문단이 가운데 있으면 그 문단이 든 목차만 길어진다", () => {
+    // T=10,000, n=2, t=5,000: 1000 + 7000 → 끊음, 나머지 1000 + 1000
+    const r = run(paras(blk("a", 1000), blk("b", 7000), blk("c", 1000), blk("d", 1000)));
+    expect(members(r)).toEqual([range(1, 2), range(3, 4)]);
+  });
+
+  it("문단 하나가 전체를 차지하면(9,000자) 목차 1개, 제목은 R-S-26 규칙", () => {
+    const r = run(paras(blk("큰 문단", 9000)));
+    expect(titles(r)).toEqual(["큰 문단"]);
+  });
+
+  it("빈 문단도 순서대로 들어간다", () => {
+    const r = run(paras(blk("a", 3000), "", blk("b", 3000), "", blk("c", 3000)));
+    // T=9,000, n=2, t=4,500: a(3000) + ""(0) + b → 6000 ≥ t → [p1..p3], [p4, p5]
+    expect(members(r)).toEqual([range(1, 3), range(4, 5)]);
+    expect(titles(r)).toEqual(["부분 1/2 · a", "부분 2/2 · c"]);
+  });
+});
+
+describe("R-S-37 분량 나누기 제목", () => {
+  it("'부분 i/m · 첫 줄'에도 100자 제한", () => {
+    const long = rep("나", 120);
+    const r = run(paras(blk(long, 5000), blk("둘", 5000)));
+    expect(titles(r)[0]).toBe(cap("부분 1/2 · " + long));
+    expect([...titles(r)[0]].length).toBe(100);
+  });
+
+  it("첫 줄의 공백을 정리한다", () => {
+    const r = run(paras(blk("  첫   줄  ", 5000), blk("둘", 5000)));
+    expect(titles(r)[0]).toBe("부분 1/2 · 첫 줄");
+  });
+
+  it("내용 있는 문단이 없는 목차 → '부분 i/m'", () => {
+    // 공백 5,000자 빈 문단 + 5,000자 → T=10,000, t=5,000: 첫 문단만으로 끊김
+    const r = run(paras(rep(" ", 5000), blk("이", 5000)));
+    expect(titles(r)).toEqual(["부분 1/2", "부분 2/2 · 이"]);
+  });
+});
+
+describe("R-S-38 분량 나누기에는 머리말·긴 목차 나누기·합치기를 적용하지 않는다", () => {
+  it("8,000자 넘는 목차도 더 나누지 않고, 첫 목차를 머리말로 떼지 않는다", () => {
+    // 번호 제목이 군마다 1개뿐이라 기준 군이 없음. T=18,008, n=4(⌈3.0013⌉), t=4,502
+    const r = run(paras("I. 가", blk("a", 9000), "1. 나", blk("b", 9000)));
+    expect(members(r)).toEqual([range(1, 2), range(3, 4)]);
+    expect(titles(r)).toEqual(["부분 1/2 · I. 가", "부분 2/2 · 1. 나"]);
+  });
+});
+
+describe("R-S-34 isHeadingLine", () => {
+  const yes = ["I. 가", "Ⅱ.호흡", "1. 가", "1.심장 생리", "1) 가", "2)기능", "가. 가", "나) 가", "제1장 가", "  1. 앞 공백", "2. " + rep("가", 37)];
+  const no = [
+    "",
+    "   ",
+    "1.5배 증가",
+    "2.3 mmHg 상승",
+    "1.1 개요",
+    "1)2단계",
+    "2. " + rep("가", 38), // 41자
+    "1. 심박수가 증가한다.",
+    "1.",
+    "1. 가 | 나",
+    "① 가",
+    "- 가",
+    "> 가",
+    "가나다 라마",
+    "제1부터 시작",
+    "본문 줄",
+  ];
+  for (const l of yes) it(`true: ${JSON.stringify(l)}`, () => expect(isHeadingLine(l)).toBe(true));
+  for (const l of no) it(`false: ${JSON.stringify(l)}`, () => expect(isHeadingLine(l)).toBe(false));
+
+  it("splitSections 후보 판정과 같다: 첫 줄로 두면 같은 결과", () => {
+    expect(isHeadingLine("1) 가") && isHeadingLine("2) 나")).toBe(true);
+    expect(run(withBody("1) 가", "2) 나")).sections).toHaveLength(2);
+    expect(isHeadingLine("1)2단계") || isHeadingLine("2)3단계")).toBe(false);
+    expect(run(withBody("1)2단계", "2)3단계")).sections).toHaveLength(1);
   });
 });
 
