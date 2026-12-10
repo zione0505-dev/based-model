@@ -95,6 +95,8 @@ const FAMILIES: Family[] = [
 ];
 
 const SENTENCE_END = new Set([".", "?", "!", "。", "…"]);
+/** R-S-23 (c): 표를 글자로 옮긴 줄 */
+const TABLE_BAR = /[|｜]/;
 
 type Candidate = { index: number; rank: number; n: number };
 
@@ -102,6 +104,7 @@ type Candidate = { index: number; rank: number; n: number };
 function candidateOf(p: OutlinedParagraph, index: number): Candidate | null {
   if (p.isEmpty) return null;
   const line = firstLine(p.text);
+  if (TABLE_BAR.test(line)) return null; // (c)
   for (const f of FAMILIES) {
     const m = f.re.exec(line);
     if (!m) continue;
@@ -117,6 +120,31 @@ function candidateOf(p: OutlinedParagraph, index: number): Candidate | null {
     return { index, rank: f.rank, n };
   }
   return null;
+}
+
+/** R-S-33: c 문단의 첫 줄 뒤와 c·d 사이에 내용이 하나도 없으면 붙어 있음 */
+function adjacent(ps: readonly OutlinedParagraph[], c: Candidate, d: Candidate): boolean {
+  const t = ps[c.index].text.replace(/^\s+/, "");
+  const nl = t.indexOf("\n");
+  if (nl >= 0 && t.slice(nl + 1).trim() !== "") return false;
+  for (let i = c.index + 1; i < d.index; i++) {
+    if (!ps[i].isEmpty) return false;
+  }
+  return true;
+}
+
+/** R-S-33: 붙어 있고 번호가 1씩 늘어나는 이웃 후보(목차·나열 묶음)를 뺀다 */
+function dropRuns(ps: readonly OutlinedParagraph[], cands: Candidate[]): Candidate[] {
+  const drop = new Set<number>();
+  for (let i = 0; i + 1 < cands.length; i++) {
+    const c = cands[i];
+    const d = cands[i + 1];
+    if (d.n === c.n + 1 && adjacent(ps, c, d)) {
+      drop.add(i);
+      drop.add(i + 1);
+    }
+  }
+  return drop.size === 0 ? cands : cands.filter((_, i) => !drop.has(i));
 }
 
 /** R-S-24: 한 군의 후보에서 제목 고르기 */
@@ -140,7 +168,7 @@ function pickHeadings(cands: Candidate[]): number[] {
 }
 
 /**
- * R-S-23~25: ps[from..to) 중 exclude를 뺀 문단에서, 순위가 minRank보다 큰 군 중 기준 군을 골라
+ * R-S-23~25·R-S-33: ps[from..to) 중 exclude를 뺀 문단에서, 순위가 minRank보다 큰 군 중 기준 군을 골라
  * 그 제목 문단 위치(절대 인덱스)와 순위를 돌려준다. 없으면 null.
  */
 function patternHeadings(
@@ -162,7 +190,9 @@ function patternHeadings(
   for (const f of FAMILIES) {
     const cands = byRank.get(f.rank);
     if (!cands) continue;
-    const picked = pickHeadings(cands);
+    // R-S-33: 묶음을 R-S-24보다 먼저 빼고, 제목이 2개 미만이면 빼기 전 후보로 되돌린다
+    let picked = pickHeadings(dropRuns(ps, cands));
+    if (picked.length < 2) picked = pickHeadings(cands);
     if (picked.length >= 2) return { rank: f.rank, indices: picked };
   }
   return null;
