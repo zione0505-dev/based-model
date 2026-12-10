@@ -934,12 +934,14 @@ describe("4.10 pdfjs 로더", () => {
       [{ y: 800, text: "2. Blood pressure regulation basics" }],
     ]);
     const ps = await extractNoteParagraphs(fileOf("note.pdf", pdf));
+    // R-E-48: 첫 줄 "1. Cardiac physiology overview"는 제목 줄이라 혼자 한 문단
     expect(ps.map((p) => p.text)).toEqual([
-      "1. Cardiac physiology overview\nCardiac output equals HR times SV\nand depends on preload and afterload",
+      "1. Cardiac physiology overview",
+      "Cardiac output equals HR times SV\nand depends on preload and afterload",
       "Starling law links stretch and force",
       "2. Blood pressure regulation basics",
     ]);
-    expect(ps.map((p) => p.id)).toEqual(["p001", "p002", "p003"]);
+    expect(ps.map((p) => p.id)).toEqual(["p001", "p002", "p003", "p004"]);
   });
 
   it("R-E-33 (통합): 거의 빈 PDF → SCANNED_PDF", async () => {
