@@ -136,7 +136,7 @@ body는 `{ "error": string, "code": string }`이다. 429 `daily_limit`만 `remai
 
 목차 하나를 동기 방식으로 검사한다. 요청 타입은 `CheckRequest`, 응답 타입은 `SectionCheckResult`이다.
 
-로그인 필수 API이며, 로그인하지 않으면 `401`을 돌려준다. 하루 검사 횟수는 `/api/check/start`에서 막는다(위의 "로그인과 권한" 참고). 이 API의 `429`는 `section_retry_limit`(단원당 재시도 포함 3회 초과)일 때만 쓰며, 재시도하면 안 되는 오류다. 429는 `code`로 구분한다(위의 "429 구분").
+로그인 필수 API이며, 로그인하지 않으면 `401`을 돌려준다. 하루 검사 횟수는 `/api/check/start`에서 막는다(위의 "로그인과 권한" 참고). 이 API의 `429`는 `section_retry_limit`(단원당 재시도 포함 3회 초과)일 때만 쓰며, 재시도하면 안 되는 오류다. 근거(`docs/specs/check-route.md`): R-RT-05(`verifyCheck`의 `429 section_retry_limit` 응답을 바꾸지 않고 그대로 전달), R-RT-34(Anthropic API의 429·5xx는 SDK 재시도 뒤 `502 claude_upstream_error`로 변환). 429는 `code`로 구분한다(위의 "429 구분").
 
 핸들러 맨 앞(입력 검사·Claude 호출보다 먼저)에서 로그인과 `checkId`를 확인한다. `verifyCheck`는 C가 `lib/db/checks.ts`에 둔다.
 
