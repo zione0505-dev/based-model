@@ -20,12 +20,15 @@ import { DROP_REASONS, type CheckLog, type CheckSectionInput, type DropReason } 
 import { extractLecturePages, extractNoteParagraphs, type ExtractedLecture, type FileLike } from "../shared/extractPages.node";
 import { failedSectionResult, mergeResults } from "../shared/mergeResults";
 import { splitSections, type SplitSectionsResult } from "../shared/sections";
-import type { Issue, SectionCheckResult } from "../shared/types";
+import type { Category, Issue, SectionCheckResult } from "../shared/types";
 import {
   categoryFlips,
   estimateCost,
   scoreRun,
   sumUsage,
+  summarizeRuns,
+  TIME_LIMIT_SECONDS,
+  timeCheck,
   validateEvalInput,
   type CategoryFlips,
   type FlipStat,
@@ -33,6 +36,8 @@ import {
   type Keywords,
   type LectureInfo,
   type RunScore,
+  type RunStat,
+  type TimeCheck,
 } from "./eval/score";
 
 // ---------------------------------------------------------------------------
@@ -231,6 +236,8 @@ type RunReport = {
   outcomes: SectionOutcome[];
   sectionCount: number;
   seconds: number;
+  /** R-E-70~72: 기준 120초, 강의록 쪽 수 */
+  time: TimeCheck;
   models: string[];
   usage: ReturnType<typeof sumUsage>;
   cost: number | null;
@@ -279,6 +286,7 @@ async function runOnce(s: LoadedSet, run: number, client: ClaudeClient): Promise
     outcomes,
     sectionCount: sections.length,
     seconds,
+    time: timeCheck(seconds, s.lecture.pages.length),
     models: [...new Set(logs.map((l) => l.model).filter((m): m is string => m !== null))],
     usage: sumUsage(logs.map((l) => l.usage)),
     cost: estimateCost(logs.map((l) => ({ model: l.model ?? requested, usage: l.usage }))),
@@ -297,6 +305,10 @@ async function runOnce(s: LoadedSet, run: number, client: ClaudeClient): Promise
 const pct = (x: number | null) => (x === null ? "–" : `${Math.round(x * 100)}%`);
 const money = (x: number | null) => (x === null ? "" : x.toFixed(3));
 const issueLine = (i: Issue) => `p.${i.sourcePage} ${i.category} ${i.id} "${i.concept}"`;
+const CATEGORY_ORDER: readonly Category[] = ["essential", "supplement", "optional"];
+const extraText = (e: Record<Category, number>) => CATEGORY_ORDER.map((c) => e[c]).join("/");
+const timeText = (t: TimeCheck) =>
+  t.overLimit ? `⚠ 기준 ${t.limitSeconds}초 초과` : `기준 ${t.limitSeconds}초 이내`;
 
 function answerWarnings(a: RunScore["answers"][number]): string {
   const w: string[] = [];
@@ -309,7 +321,10 @@ function answerWarnings(a: RunScore["answers"][number]): string {
 function detailLines(s: LoadedSet, r: RunReport): string[] {
   const t = r.score.totals;
   const L: string[] = [];
-  L.push(`찾음 ${t.found}/${t.answers} · 중요도 일치 ${t.categoryMatched}/${t.found} (${pct(t.categoryAgreement)})`);
+  L.push(
+    `찾음 ${t.found}/${t.answers} · 개념 맞음 ${t.conceptFound}/${t.answers}` +
+      ` · 중요도 일치 ${t.categoryMatched}/${t.found} (${pct(t.categoryAgreement)})`,
+  );
   for (const a of r.score.answers) {
     const k = s.key.answers.find((x) => x.id === a.id)!;
     const head = `  ${a.id} p.${a.range.from}${a.range.to !== a.range.from ? `–${a.range.to}` : ""} ${k.category} "${k.concept}"`;
@@ -317,18 +332,30 @@ function detailLines(s: LoadedSet, r: RunReport): string[] {
       const hits = a.matchedIndices.map((i) => r.issues[i]);
       L.push(`${head} → 찾음, 중요도 ${a.categoryMatch ? "일치" : "불일치"}${answerWarnings(a)}`);
       for (const i of hits) L.push(`      ${issueLine(i)}`);
+    } else if (a.conceptFound) {
+      const hits = r.score.issues.filter((c) => c.kind === "pageMismatch" && c.answerId === a.id);
+      L.push(`${head} → 개념 맞음(쪽 불일치)${answerWarnings(a)}`);
+      for (const c of hits) L.push(`      ${issueLine(c.issue)}`);
     } else {
       L.push(`${head} → 놓침${answerWarnings(a)}`);
     }
   }
-  const group = (title: string, kind: string, withAnswer: boolean) => {
+  const group = (title: string, kind: string, withAnswer: boolean, withReason = false) => {
     const list = r.score.issues.filter((c) => c.kind === kind);
     L.push(`${title}: ${list.length}개`);
-    for (const c of list) L.push(`  - ${withAnswer ? `[${c.answerId}] ` : ""}${issueLine(c.issue)}`);
+    for (const c of list) {
+      L.push(`  - ${withAnswer ? `[${c.answerId}] ` : ""}${issueLine(c.issue)}`);
+      if (withReason) L.push(`      이유: ${c.issue.reason}`); // R-E-67
+    }
   };
   group("찾음 후보(사람 확인, 찾음으로 세지 않음)", "candidate", true);
-  group("쪽 불일치(키워드는 맞고 쪽이 범위 밖)", "pageMismatch", true);
-  group("틀린 지적 후보(정답표에 없음, 사람 확인 필요 — 틀렸다고 단정하지 않음)", "falsePositive", false);
+  group("쪽 불일치(키워드는 맞고 쪽이 범위 밖, 개념 맞음으로 셈)", "pageMismatch", true);
+  group(
+    `틀린 지적 후보(정답표에 없음, 사람 확인 필요 — 틀렸다고 단정하지 않음; 필수/보충/선택 ${extraText(t.extraIssues)})`,
+    "falsePositive",
+    false,
+    true,
+  );
   L.push(`같은 정답 중복 지적: ${t.duplicates}개`);
   const reasons = DROP_REASONS.filter((d) => r.dropped[d] > 0).map((d) => `${d} ${r.dropped[d]}`);
   L.push(`근거 검증으로 버려진 지적: ${r.droppedTotal}개${reasons.length ? ` (${reasons.join(", ")})` : ""}`);
@@ -336,7 +363,8 @@ function detailLines(s: LoadedSet, r: RunReport): string[] {
   L.push(`실패 단원: ${failed.length ? failed.map((o) => `${o.sectionId} (${o.error})`).join("; ") : "없음"}`);
   const u = r.usage;
   L.push(
-    `단원 ${r.sectionCount}개 · ${r.seconds.toFixed(1)}초 · 모델 ${r.models.join(", ") || "(응답 없음)"} · PROMPT_VERSION ${PROMPT_VERSION}`,
+    `단원 ${r.sectionCount}개 · 강의록 ${r.time.pageCount}쪽 · ${r.seconds.toFixed(1)}초 (${timeText(r.time)})` +
+      ` · 모델 ${r.models.join(", ") || "(응답 없음)"} · PROMPT_VERSION ${PROMPT_VERSION}`,
   );
   L.push(
     `토큰: 입력 ${u.inputTokens} · 출력 ${u.outputTokens} · 캐시 쓰기 ${u.cacheCreationInputTokens} · 캐시 읽기 ${u.cacheReadInputTokens}` +
@@ -356,10 +384,76 @@ function flipLine(f: CategoryFlips): string {
   return [flipText("정답", f.answers), flipText("그 밖", f.others), flipText("전체", f.total)].join(" · ");
 }
 
+// 4.10절 반복 실행 요약
+type StatFormat = "count" | "seconds" | "rate" | "money";
+
+/** `최소–최대 (평균)`. 평균은 소수 첫째 자리, 비율은 %, 비용은 다른 비용 칸과 같게 소수 셋째 자리 */
+function statText(st: RunStat | null, f: StatFormat): string {
+  if (st === null) return "–";
+  const v = (x: number, mean: boolean) => {
+    if (f === "rate") return `${Math.round(x * 100)}%`;
+    if (f === "money") return x.toFixed(3);
+    if (mean) return x.toFixed(1);
+    return f === "seconds" ? x.toFixed(0) : String(x);
+  };
+  return `${v(st.min, false)}–${v(st.max, false)} (${v(st.mean, true)})`;
+}
+
+type SummaryItem = { label: string; format: StatFormat; pick: (r: RunReport) => number | null; suffix?: (r: RunReport) => string };
+
+/** R-E-83: 요약할 지표 */
+const SUMMARY_ITEMS: readonly SummaryItem[] = [
+  { label: "찾음", format: "count", pick: (r) => r.score.totals.found, suffix: (r) => `/${r.score.totals.answers}` },
+  { label: "개념 맞음", format: "count", pick: (r) => r.score.totals.conceptFound, suffix: (r) => `/${r.score.totals.answers}` },
+  { label: "중요도 일치 수", format: "count", pick: (r) => r.score.totals.categoryMatched },
+  { label: "중요도 일치율", format: "rate", pick: (r) => r.score.totals.categoryAgreement },
+  { label: "틀린 후보", format: "count", pick: (r) => r.score.totals.falsePositives },
+  { label: "틀린 후보(필수)", format: "count", pick: (r) => r.score.totals.extraIssues.essential },
+  { label: "틀린 후보(보충)", format: "count", pick: (r) => r.score.totals.extraIssues.supplement },
+  { label: "틀린 후보(선택)", format: "count", pick: (r) => r.score.totals.extraIssues.optional },
+  { label: "찾음 후보", format: "count", pick: (r) => r.score.totals.candidates },
+  { label: "쪽 불일치", format: "count", pick: (r) => r.score.totals.pageMismatches },
+  { label: "중복", format: "count", pick: (r) => r.score.totals.duplicates },
+  { label: "버려짐", format: "count", pick: (r) => r.droppedTotal },
+  { label: "실패 단원", format: "count", pick: (r) => r.failedSectionIds.length },
+  { label: "시간(s)", format: "seconds", pick: (r) => r.seconds },
+  { label: "입력", format: "count", pick: (r) => r.usage.inputTokens },
+  { label: "출력", format: "count", pick: (r) => r.usage.outputTokens },
+  { label: "캐시 쓰기", format: "count", pick: (r) => r.usage.cacheCreationInputTokens },
+  { label: "캐시 읽기", format: "count", pick: (r) => r.usage.cacheReadInputTokens },
+  { label: "비용($, 대략)", format: "money", pick: (r) => r.cost },
+];
+
+function summaryCell(reports: readonly RunReport[], label: string): string {
+  const item = SUMMARY_ITEMS.find((i) => i.label === label);
+  if (!item) throw new Error(`요약 지표가 없습니다: ${label}`);
+  const text = statText(summarizeRuns(reports.map(item.pick)), item.format);
+  return item.suffix && text !== "–" ? `${text}${item.suffix(reports[0])}` : text;
+}
+
+const overText = (reports: readonly RunReport[]) => `${reports.filter((r) => r.time.overLimit).length}/${reports.length}`;
+
+function summaryLines(reports: readonly RunReport[]): string[] {
+  return [
+    ...SUMMARY_ITEMS.map((i) => `${i.label}: ${summaryCell(reports, i.label)}`),
+    `기준 ${TIME_LIMIT_SECONDS}초 초과: ${overText(reports)}`,
+  ];
+}
+
 // docs/plans/eval.md: 숫자만 (5.3절)
-const MD_HEADER = [
-  "| 날짜 | 모델 | PROMPT_VERSION | 세트 | 실행 | 찾음 | 중요도 일치 | 틀린 후보 | 찾음 후보 | 쪽 불일치 | 중복 | 버려짐 | 실패 단원 | 단원 | 시간(s) | 입력 | 출력 | 캐시 쓰기 | 캐시 읽기 | 비용($, 대략) |",
-  "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+const MD_COLUMNS = [
+  "날짜", "모델", "PROMPT_VERSION", "세트", "실행", "찾음", "개념 맞음", "중요도 일치", "틀린 후보",
+  "틀린 후보(필수/보충/선택)", "찾음 후보", "쪽 불일치", "중복", "버려짐", "실패 단원", "단원", "강의록 쪽",
+  "시간(s)", "기준 초과", "입력", "출력", "캐시 쓰기", "캐시 읽기", "비용($, 대략)",
+] as const;
+const MD_HEADER = [`| ${MD_COLUMNS.join(" | ")} |`, `|${"---|".repeat(MD_COLUMNS.length)}`];
+/** 새 열의 뜻. docs/plans/eval.md 첫머리와 같게 유지한다 */
+const MD_COLUMN_NOTES = [
+  "- 개념 맞음 = 쪽과 상관없이 개념이 맞은 정답 수/정답 수 (찾음 + 쪽만 범위 밖인 것).",
+  "- 틀린 후보(필수/보충/선택) = 정답표와 맞지 않는 지적 수를 category별로 나눈 것. 합은 `틀린 후보`와 같다. 사람이 확인할 후보이며 틀렸다고 단정하지 않는다.",
+  "- 강의록 쪽 = 추출된 강의록 쪽 수.",
+  "- 기준 초과 = 검사 시간이 쪽수와 상관없이 120초를 넘으면 ⚠. `요약` 행에서는 초과한 실행 수/실행 수.",
+  "- `요약` 행: `--runs` ≥ 2일 때 칸마다 `최소–최대 (평균)`. 평균은 소수 첫째 자리, 비율은 %, 비용은 소수 셋째 자리.",
 ];
 const MD_INTRO = [
   "# 테스트 세트 평가 기록",
@@ -369,6 +463,7 @@ const MD_INTRO = [
   "- 숫자만 적는다. 개념 이름, 키워드, 인용문, 정리본·강의록 문장은 넣지 않는다(테스트 세트는 공유 금지 자료). 자세한 보고서는 `uploads/eval/`(커밋 안 됨)에 있다.",
   "- 찾음 = 찾은 정답 수/정답 수. 중요도 일치 = 일치 수/찾은 수. 비용은 대략(달러).",
   "- `변동` 행: `--runs` ≥ 2일 때 실행 간 category가 바뀐 수/비교 대상 수 (정답 단위 · 그 밖의 지적 · 전체).",
+  ...MD_COLUMN_NOTES,
   "",
 ];
 
@@ -382,15 +477,19 @@ function mdRow(r: RunReport): string {
     r.set,
     String(r.run),
     `${t.found}/${t.answers}`,
+    `${t.conceptFound}/${t.answers}`,
     `${t.categoryMatched}/${t.found}`,
     String(t.falsePositives),
+    extraText(t.extraIssues),
     String(t.candidates),
     String(t.pageMismatches),
     String(t.duplicates),
     String(r.droppedTotal),
     String(r.failedSectionIds.length),
     String(r.sectionCount),
+    String(r.time.pageCount),
     r.seconds.toFixed(0),
+    r.time.overLimit ? "⚠" : "",
     String(u.inputTokens),
     String(u.outputTokens),
     String(u.cacheCreationInputTokens),
@@ -402,20 +501,66 @@ function mdRow(r: RunReport): string {
 
 function mdFlipRow(set: string, models: string[], f: CategoryFlips): string {
   const cells = [today(), models.join(", ") || "–", PROMPT_VERSION, set, "변동", flipLine(f)];
-  while (cells.length < 20) cells.push("");
+  while (cells.length < MD_COLUMNS.length) cells.push("");
   return `| ${cells.join(" | ")} |`;
 }
 
-/** 표 끝에 행을 더한다. 파일이 없으면 머리를 만들고, 끝이 표가 아니면 새 표를 시작한다 */
+/** 5.3절 `요약` 행. 열 순서는 MD_COLUMNS와 같다 */
+function mdSummaryRow(reports: readonly RunReport[]): string {
+  const c = (label: string) => summaryCell(reports, label);
+  const models = [...new Set(reports.flatMap((r) => r.models))];
+  const pages = [...new Set(reports.map((r) => r.time.pageCount))];
+  const sections = [...new Set(reports.map((r) => r.sectionCount))];
+  const cells = [
+    today(),
+    models.join(", ") || "–",
+    PROMPT_VERSION,
+    reports[0].set,
+    "요약",
+    c("찾음"),
+    c("개념 맞음"),
+    c("중요도 일치율"),
+    c("틀린 후보"),
+    [c("틀린 후보(필수)"), c("틀린 후보(보충)"), c("틀린 후보(선택)")].join(" / "),
+    c("찾음 후보"),
+    c("쪽 불일치"),
+    c("중복"),
+    c("버려짐"),
+    c("실패 단원"),
+    sections.join(", "),
+    pages.join(", "),
+    c("시간(s)"),
+    overText(reports),
+    c("입력"),
+    c("출력"),
+    c("캐시 쓰기"),
+    c("캐시 읽기"),
+    c("비용($, 대략)"),
+  ];
+  return `| ${cells.join(" | ")} |`;
+}
+
+/** 파일 끝 표의 머리 줄. 끝이 표가 아니면 null */
+function lastTableHeader(text: string): string | null {
+  const lines = text.trimEnd().split("\n");
+  if (!(lines.at(-1) ?? "").startsWith("|")) return null;
+  let i = lines.length - 1;
+  while (i > 0 && lines[i - 1].startsWith("|")) i--;
+  return lines[i];
+}
+
+/**
+ * 표 끝에 행을 더한다. 파일이 없으면 첫머리 설명과 머리를 만든다.
+ * 끝이 표가 아니거나 끝 표의 머리가 지금 머리와 다르면(열이 바뀜) 기존 표를 두고 새 표를 시작한다.
+ */
 async function appendEvalMd(rows: string[]): Promise<void> {
   if (!existsSync(EVAL_MD)) {
     await writeFile(EVAL_MD, [...MD_INTRO, ...MD_HEADER, ...rows].join("\n") + "\n");
     return;
   }
   const text = await readFile(EVAL_MD, "utf8");
-  const lastLine = text.trimEnd().split("\n").pop() ?? "";
   const prefix = text.endsWith("\n") ? "" : "\n";
-  const lines = lastLine.startsWith("|") ? rows : ["", ...MD_HEADER, ...rows];
+  const lines = lastTableHeader(text) === MD_HEADER[0] ? rows : ["", ...MD_HEADER, ...rows];
   await appendFile(EVAL_MD, prefix + lines.join("\n") + "\n");
 }
 
@@ -433,6 +578,7 @@ async function writeDetailReport(s: LoadedSet, r: RunReport, lines: string[]): P
     `- 날짜: ${today()} · checkId: ${r.checkId}`,
     `- 모델: ${r.models.join(", ") || "–"} · PROMPT_VERSION: ${PROMPT_VERSION}`,
     `- 강의록 ${s.lecture.pages.length}쪽 (글자 못 읽는 쪽: ${s.lecture.unreadablePages.join(", ") || "없음"}) · 정리본 문단 ${s.paragraphCount}개`,
+    `- 검사 시간: ${r.seconds.toFixed(1)}초 (${timeText(r.time)})`,
     "",
     "```",
     ...lines,
@@ -447,6 +593,7 @@ async function writeDetailReport(s: LoadedSet, r: RunReport, lines: string[]): P
     promptVersion: PROMPT_VERSION,
     models: r.models,
     seconds: r.seconds,
+    time: r.time,
     usage: r.usage,
     cost: r.cost,
     outline: s.split.outline,
@@ -508,6 +655,12 @@ async function main(): Promise<void> {
       const base = await writeDetailReport(s, r, lines);
       await appendEvalMd([mdRow(r)]);
       console.log(`  보고서: ${base}.md / .json · 기록: docs/plans/eval.md`);
+    }
+    // R-E-83·84: 2번 이상일 때만 요약. 표 순서는 실행 행 → 요약 → 변동
+    if (reports.length >= 2) {
+      console.log(`\n  요약 (${s.name}, ${cli.runs}회, 최소–최대 (평균)):`);
+      console.log(summaryLines(reports).map((l) => "    " + l).join("\n"));
+      await appendEvalMd([mdSummaryRow(reports)]);
     }
     const flips = categoryFlips(reports.map((r) => r.score));
     if (flips) {

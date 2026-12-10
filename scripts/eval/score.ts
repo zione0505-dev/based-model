@@ -1,4 +1,4 @@
-// 테스트 세트 채점. 명세: docs/specs/eval-testsets.md 3·4절
+// 테스트 세트 채점. 명세: docs/specs/eval-testsets.md 3·4절 (4.7~4.10절 포함)
 // 순수 함수만 둔다. 파일·네트워크를 쓰지 않는다.
 
 import type { ClaudeUsage } from "../../lib/checker/claudeClient";
@@ -45,6 +45,8 @@ export type AnswerScore = {
   id: string;
   range: PageRange;
   found: boolean;
+  /** R-E-60 */
+  conceptFound: boolean;
   categoryMatch: boolean;
   /** "정답 일치(k)" 지적의 issues 위치, 오름차순 */
   matchedIndices: number[];
@@ -57,6 +59,8 @@ export type AnswerScore = {
 export type RunTotals = {
   answers: number;
   found: number;
+  /** R-E-61 */
+  conceptFound: number;
   categoryMatched: number;
   /** categoryMatched / found. found가 0이면 null */
   categoryAgreement: number | null;
@@ -64,10 +68,19 @@ export type RunTotals = {
   candidates: number;
   pageMismatches: number;
   falsePositives: number;
+  /** R-E-65: 틀린 지적 후보(R-E-13)의 category별 수 */
+  extraIssues: Record<Category, number>;
   duplicates: number;
 };
 
 export type RunScore = { answers: AnswerScore[]; issues: ClassifiedIssue[]; totals: RunTotals };
+
+/** R-E-70: 쪽수와 상관없는 고정 기준(초) */
+export const TIME_LIMIT_SECONDS = 120 as const;
+export type TimeCheck = { seconds: number; pageCount: number; limitSeconds: number; overLimit: boolean };
+
+/** R-E-80 */
+export type RunStat = { min: number; max: number; mean: number; n: number };
 
 export type FlipStat = { compared: number; changed: number; rate: number | null };
 export type CategoryFlips = { answers: FlipStat; others: FlipStat; total: FlipStat };
@@ -160,6 +173,13 @@ function pagesOf(r: PageRange): number[] {
   return out;
 }
 
+/** R-E-65: 틀린 지적 후보(R-E-13)만 category별로. 세 키는 항상 있다 */
+function countExtraIssues(classified: readonly ClassifiedIssue[]): Record<Category, number> {
+  const out = Object.fromEntries(CATEGORIES.map((c) => [c, 0])) as Record<Category, number>;
+  for (const c of classified) if (c.kind === "falsePositive") out[c.issue.category]++;
+  return out;
+}
+
 /** 4.2~4.4절. 먼저 validateEvalInput을 거친다 */
 export function scoreRun(
   key: KeyFile,
@@ -180,11 +200,14 @@ export function scoreRun(
   const answers: AnswerScore[] = prepared.map(({ key: a, range }) => {
     const matched = classified.filter((c) => c.kind === "matched" && c.answerId === a.id);
     const found = matched.length > 0;
+    // R-E-60: 정답 일치 또는 쪽 불일치. 찾음 후보는 넣지 않는다 (R-E-62)
+    const conceptFound = found || classified.some((c) => c.kind === "pageMismatch" && c.answerId === a.id);
     const pages = pagesOf(range);
     return {
       id: a.id,
       range,
       found,
+      conceptFound,
       categoryMatch: matched.some((c) => c.issue.category === a.category), // R-E-21
       matchedIndices: matched.map((c) => c.index),
       duplicates: found ? matched.length - 1 : 0, // R-E-22
@@ -200,12 +223,14 @@ export function scoreRun(
   const totals: RunTotals = {
     answers: answers.length,
     found,
+    conceptFound: answers.filter((a) => a.conceptFound).length, // R-E-61
     categoryMatched,
     categoryAgreement: found === 0 ? null : categoryMatched / found,
     matched: count("matched"),
     candidates: count("candidate"),
     pageMismatches: count("pageMismatch"),
     falsePositives: count("falsePositive"),
+    extraIssues: countExtraIssues(classified), // R-E-65
     duplicates: answers.reduce((n, a) => n + a.duplicates, 0),
   };
   return { answers, issues: classified, totals };
@@ -286,4 +311,17 @@ export function estimateCost(entries: readonly CostEntry[]): number | null {
       1_000_000;
   }
   return total;
+}
+
+/** 4.9절 (R-E-70~72) */
+export function timeCheck(seconds: number, pageCount: number): TimeCheck {
+  return { seconds, pageCount, limitSeconds: TIME_LIMIT_SECONDS, overLimit: seconds > TIME_LIMIT_SECONDS };
+}
+
+/** 4.10절. null은 빼고 계산, 남는 값이 없으면 null (R-E-80~82) */
+export function summarizeRuns(values: readonly (number | null)[]): RunStat | null {
+  const xs = values.filter((v): v is number => v !== null);
+  if (xs.length === 0) return null;
+  const sum = xs.reduce((a, b) => a + b, 0);
+  return { min: Math.min(...xs), max: Math.max(...xs), mean: sum / xs.length, n: xs.length };
 }
