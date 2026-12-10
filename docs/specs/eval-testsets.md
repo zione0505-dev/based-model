@@ -1,6 +1,6 @@
 # 명세: 테스트 세트 정확도 평가 (`scripts/eval-testsets.ts`, `scripts/eval/score.ts`)
 
-- 상태: 승인됨 (2026-12-10)
+- 상태: 승인됨 (2026-12-10, 4.7~4.10절 개정 포함)
 - 관련: `docs/api-contract.md`의 "검사 흐름", `docs/specs/merge-results.md`(개념 정규화), `lib/checker/types.ts`의 `CheckLog`
 - 형식: EARS (Ubiquitous / When / While / If-Then / Where)
 
@@ -67,6 +67,7 @@ export type AnswerScore = {
   id: string;
   range: PageRange;
   found: boolean;                          // R-E-20
+  conceptFound: boolean;                   // R-E-60
   categoryMatch: boolean;                  // R-E-21
   matchedIndices: number[];                // "정답 일치(k)" 지적의 issues 위치, 오름차순
   duplicates: number;                      // R-E-22
@@ -78,16 +79,25 @@ export type AnswerScore = {
 export type RunTotals = {
   answers: number;
   found: number;
+  conceptFound: number;                    // R-E-61
   categoryMatched: number;
   categoryAgreement: number | null;        // categoryMatched / found, found가 0이면 null
   matched: number;
   candidates: number;
   pageMismatches: number;
   falsePositives: number;
+  extraIssues: Record<Category, number>;   // R-E-65
   duplicates: number;
 };
 
 export type RunScore = { answers: AnswerScore[]; issues: ClassifiedIssue[]; totals: RunTotals };
+
+/** R-E-70: 쪽수와 상관없는 고정 기준(초) */
+export const TIME_LIMIT_SECONDS: 120;
+export type TimeCheck = { seconds: number; pageCount: number; limitSeconds: number; overLimit: boolean };
+
+/** R-E-80 */
+export type RunStat = { min: number; max: number; mean: number; n: number };
 
 export type FlipStat = { compared: number; changed: number; rate: number | null };
 export type CategoryFlips = { answers: FlipStat; others: FlipStat; total: FlipStat };
@@ -108,6 +118,10 @@ export function categoryFlips(runs: readonly RunScore[]): CategoryFlips | null;
 export function sumUsage(usages: readonly ClaudeUsage[]): ClaudeUsage;  // R-E-50
 /** 4.6절. 항목이 없으면 0, 단가표에 없는 모델이 하나라도 있으면 null (R-E-52) */
 export function estimateCost(entries: readonly CostEntry[]): number | null;
+/** 4.9절 (R-E-70~72) */
+export function timeCheck(seconds: number, pageCount: number): TimeCheck;
+/** 4.10절. null은 빼고 계산, 남는 값이 없으면 null (R-E-80~82) */
+export function summarizeRuns(values: readonly (number | null)[]): RunStat | null;
 ```
 
 ## 3. 용어
@@ -159,13 +173,16 @@ export function estimateCost(entries: readonly CostEntry[]): number | null;
 | 지표 | 정의 |
 |---|---|
 | 찾은 수 | 찾은 정답 수. "찾은 수 / 정답 수"로 표시 |
+| 개념 맞음 수 | 개념이 맞은 정답 수(R-E-61). "개념 맞음 수 / 정답 수"로 표시 |
 | 중요도 일치 | 중요도가 일치한 정답 수 / 찾은 수. 찾은 수가 0이면 `null`("–"로 표시) |
 | 틀린 지적 후보 수 | R-E-13 지적 수 |
+| category별 틀린 지적 후보 수 | R-E-13 지적을 `essential`·`supplement`·`optional`로 나눈 수(R-E-65) |
 | 찾음 후보 수 | R-E-11 지적 수 |
 | 쪽 불일치 수 | R-E-12 지적 수 |
 | 중복 지적 수 | R-E-22의 합 |
 
 - R-E-30: 분류별 지적 수의 합은 `issues.length`와 같아야 한다. 즉 정답 일치 + 찾음 후보 + 쪽 불일치 + 틀린 지적 후보 = 지적 수이고, 정답 일치 = 찾은 수 + 중복 지적 수다.
+- R-E-31: 찾은 수 ≤ 개념 맞음 수 ≤ 정답 수이고, category별 틀린 지적 후보 수의 합 = 틀린 지적 후보 수다.
 
 ### 4.5 실행 간 category 변동 (`--runs` ≥ 2)
 
@@ -190,6 +207,43 @@ export function estimateCost(entries: readonly CostEntry[]): number | null;
 | `claude-opus-5-5` | 4 | 20 | 5 | 0.20 |
 
 비용 = (입력×입력단가 + 출력×출력단가 + 캐시쓰기×캐시쓰기단가 + 캐시읽기×캐시읽기단가) / 1,000,000
+
+### 4.7 개념 맞음 (쪽과 상관없음)
+
+| ID | 유형 | 요구사항 |
+|---|---|---|
+| R-E-60 | Ubiquitous | 정답 k에 "정답 일치(k)"(R-E-10) 또는 "쪽 불일치(k)"(R-E-12) 지적이 하나 이상 있으면 k는 **개념 맞음**이다. 지적이 몇 개든 1번만 센다. |
+| R-E-61 | Ubiquitous | 실행의 개념 맞음 수는 개념 맞음인 정답 수다. |
+| R-E-62 | Ubiquitous | 개념 맞음은 4.2절 분류를 바꾸지 않는다. 예를 들어 k1 쪽 범위 안에 있고 k3 키워드만 맞는 지적은 "k1 찾음 후보"이므로 k3의 개념 맞음에도, k1의 개념 맞음에도 들어가지 않는다. 중요도 일치(R-E-21)와 중복 지적 수(R-E-22)는 지금처럼 정답 일치 지적만 본다. |
+
+### 4.8 category별 틀린 지적 후보
+
+| ID | 유형 | 요구사항 |
+|---|---|---|
+| R-E-65 | Ubiquitous | `extraIssues`는 R-E-13 틀린 지적 후보만 그 지적의 `category`별로 센다. 찾음 후보(R-E-11), 쪽 불일치(R-E-12), 중복 지적(R-E-22)은 넣지 않는다. 세 category 키는 0이어도 항상 있다. |
+| R-E-66 | Ubiquitous | 이 값은 "틀린 지적 후보"다. 출력은 틀렸다고 단정하지 않고 "사람 확인 필요"로 표시한다. |
+| R-E-67 | Ubiquitous | 자세한 보고서(`uploads/eval/`)에는 틀린 지적 후보마다 `concept`, `sourcePage`, `category`, `reason`을 목록으로 남긴다. `sourceQuote`는 넣지 않는다. |
+
+### 4.9 처리 시간
+
+| ID | 유형 | 요구사항 |
+|---|---|---|
+| R-E-70 | Ubiquitous | 기준 시간은 강의록 쪽수와 상관없이 **120초**(`TIME_LIMIT_SECONDS`)다. 팀 완료 조건 "40쪽 강의록 2분 이내"에서 왔다. |
+| R-E-71 | Ubiquitous | `timeCheck(seconds, pageCount)`는 `{ seconds, pageCount, limitSeconds: 120, overLimit }`를 돌려준다. `overLimit`은 `seconds > 120`일 때만 `true`다(120초 정각은 이내). |
+| R-E-72 | Ubiquitous | 시간은 실행마다 5.2절 6단계 시작부터 8단계 합치기 끝까지 잰다(텍스트 추출 제외). `pageCount`는 추출된 강의록 쪽 수(`lecture.pages.length`)다. |
+| R-E-73 | If-Then | `overLimit`이면 콘솔, 자세한 보고서, `docs/plans/eval.md`에 기준 초과를 표시해야 한다. |
+
+측정 범위: 평가 스크립트는 `checkSection`을 같은 프로세스에서 직접 부른다. 실제 화면에서 드는 브라우저 텍스트 추출, 검사 시작 요청, `/api/check` HTTP 왕복은 들어가지 않으므로, 실제 화면보다 시간이 짧게 나올 수 있다. 단원 동시성(첫 단원 단독, 응답 뒤 최대 2개씩)은 `app/check/page.tsx`와 같다.
+
+### 4.10 반복 실행 요약 (`--runs` ≥ 2)
+
+| ID | 유형 | 요구사항 |
+|---|---|---|
+| R-E-80 | Ubiquitous | `summarizeRuns(values)`는 `null`이 아닌 값들의 `{ min, max, mean, n }`을 돌려준다. `n`은 그 값의 개수이고, `mean`은 산술 평균이며 반올림하지 않는다. |
+| R-E-81 | If-Then | 값이 없거나 모두 `null`이면 `null`을 돌려줘야 한다. |
+| R-E-82 | Ubiquitous | 인자를 바꾸지 않는다. |
+| R-E-83 | Where | `--runs` ≥ 2이면 세트별로 다음 지표의 최소·최대·평균을 출력한다: 찾은 수, 개념 맞음 수, 중요도 일치 수, 중요도 일치율, 틀린 지적 후보 수(합계, category별), 찾음 후보 수, 쪽 불일치 수, 중복 지적 수, 버려진 수, 실패 단원 수, 시간, 토큰 4종, 비용. 기준 초과는 "초과한 실행 수 / 실행 수"로 출력한다. |
+| R-E-84 | Where | 실행이 1번이면 요약을 출력하지 않는다. |
 
 ## 5. 실행 스크립트 (`scripts/eval-testsets.ts`)
 
@@ -220,21 +274,25 @@ npm run eval -- [--set set1|set2|all] [--runs N]
 ### 5.3 출력
 
 콘솔(세트·실행마다):
-- 찾은 수/정답 수와 정답별 상태(찾음/놓침, 중요도 일치, 글자 못 읽는 쪽 경고)
-- 찾음 후보, 쪽 불일치, 틀린 지적 후보 목록(concept, sourcePage, category). 틀린 지적 후보는 "사람 확인 필요"로만 표시하고 틀렸다고 단정하지 않는다.
+- 첫 줄: `찾음 N/정답 수 · 개념 맞음 M/정답 수 · 중요도 일치 a/N (비율)`
+- 정답별 상태: 찾음 / 개념 맞음(쪽 불일치) / 놓침, 중요도 일치, 글자 못 읽는 쪽 경고
+- 찾음 후보, 쪽 불일치, 틀린 지적 후보 목록(concept, sourcePage, category). 틀린 지적 후보는 "사람 확인 필요"로만 표시하고 틀렸다고 단정하지 않는다. 목록 머리에 category별 수(필수·보충·선택)를 적는다.
 - 중복 지적 수
 - 근거 검증으로 버려진 수와 이유(`log.dropped` 합계, 이유별), 실패한 단원
-- 단원 수, 걸린 시간(검사 시작~합치기 끝, 초), 토큰 4종 합계, 대략 비용
-- `--runs` ≥ 2이면 세트별 category 변동 비율(4.5절)
+- 단원 수, 강의록 쪽 수, 걸린 시간(검사 시작~합치기 끝, 초), 기준(120초) 초과이면 `⚠ 기준 120초 초과`, 토큰 4종 합계, 대략 비용
+- `--runs` ≥ 2이면 세트별 지표 요약(4.10절, 지표마다 한 줄 `최소–최대 (평균)`)과 category 변동 비율(4.5절)
 
 `docs/plans/eval.md` (커밋됨): **숫자만** 누적한다. 파일이 없으면 제목과 표 머리를 만들고, 있으면 표 끝에 행을 더한다. 개념 이름, 키워드, 인용문, 정리본·강의록 문장은 넣지 않는다.
 
-| 날짜 | 모델 | PROMPT_VERSION | 세트 | 실행 | 찾음 | 중요도 일치 | 틀린 후보 | 찾음 후보 | 쪽 불일치 | 중복 | 버려짐 | 실패 단원 | 단원 | 시간(s) | 입력 | 출력 | 캐시 쓰기 | 캐시 읽기 | 비용($, 대략) |
+| 날짜 | 모델 | PROMPT_VERSION | 세트 | 실행 | 찾음 | 개념 맞음 | 중요도 일치 | 틀린 후보 | 틀린 후보(필수/보충/선택) | 찾음 후보 | 쪽 불일치 | 중복 | 버려짐 | 실패 단원 | 단원 | 강의록 쪽 | 시간(s) | 기준 초과 | 입력 | 출력 | 캐시 쓰기 | 캐시 읽기 | 비용($, 대략) |
 
-- 세트 칸에는 `set1`·`set2`만 쓴다. `--runs` ≥ 2이면 같은 세트의 실행 행들 아래에 `변동` 행 하나를 더한다(정답 단위·그 밖·전체 비율).
+- 세트 칸에는 `set1`·`set2`만 쓴다.
+- `틀린 후보(필수/보충/선택)` 칸은 `2/1/0`처럼 쓴다. `기준 초과` 칸은 초과면 `⚠`, 아니면 빈칸이다.
+- `--runs` ≥ 2이면 같은 세트의 실행 행들 아래에 `요약` 행(실행 칸 `요약`, 수치 칸마다 `최소–최대 (평균)`, 평균은 소수 첫째 자리, 비율은 %, 기준 초과 칸은 `초과 수/실행 수`, 값이 없으면 `–`)을 더하고, 그 아래에 `변동` 행 하나를 더한다(정답 단위·그 밖·전체 비율).
 - 모델 칸에는 실제 응답 모델(`log.model`)을 쓰고, 여러 개면 `,`로 잇는다.
+- 파일 끝 표의 머리가 지금 표 머리와 다르면(열이 바뀐 경우) 기존 표를 고치지 않고 빈 줄 뒤에 새 표 머리를 만들어 행을 더한다. 파일 첫머리 설명은 새로 만들 때만 쓴다.
 
-`uploads/eval/` (gitignore 대상, 커밋 안 됨): 실행마다 자세한 보고서 `<YYYYMMDD-HHmmss>-<set>-r<n>.md`와 원자료 `….json`(합친 `CheckResult`, 단원별 `CheckLog`, 채점 결과)을 저장한다. 개념 이름이 들어가도 된다. `sourceQuote`는 넣지 않는다.
+`uploads/eval/` (gitignore 대상, 커밋 안 됨): 실행마다 자세한 보고서 `<YYYYMMDD-HHmmss>-<set>-r<n>.md`와 원자료 `….json`(합친 `CheckResult`, 단원별 `CheckLog`, 채점 결과, `timeCheck` 결과)을 저장한다. 개념 이름이 들어가도 된다. `sourceQuote`는 넣지 않는다. 보고서에는 틀린 지적 후보 목록(R-E-67: concept, sourcePage, category, reason)을 "사람 확인 필요" 표시와 함께 넣는다.
 
 ### 5.4 하지 않는 것
 - `uploads/testsets/` 파일을 수정·복사하지 않는다. `original.docx`는 열지 않는다.
@@ -253,6 +311,10 @@ npm run eval -- [--set set1|set2|all] [--runs N]
 - 입력 오류(R-E-01~03)
 - category 변동(정답 단위, 그 밖 단위, 비교 대상 없음)
 - 비용(두 모델, 표에 없는 모델 → `null`)
+- 개념 맞음(정답 일치·쪽 불일치로 맞음, 찾음 후보만으로는 아님, 1번만 셈, R-E-62의 우선순위 예)과 불변식 R-E-31
+- category별 틀린 지적 후보(R-E-13만 셈, 세 키 항상 있음, 합 = 틀린 지적 후보 수)
+- 처리 시간 기준(120초 이내·정각·초과, 쪽수와 무관)
+- 반복 실행 요약(최소·최대·평균·n, `null` 제외, 빈 입력·모두 `null` → `null`, 인자 불변)
 
 ## 7. 변경 이력
 
@@ -260,3 +322,4 @@ npm run eval -- [--set set1|set2|all] [--runs N]
 |---|---|
 | 2026-12-10 | 초안 작성, 승인 |
 | 2026-12-10 | 2.1절 공개 인터페이스 추가 (Red 단계 껍데기 `scripts/eval/score.ts`의 export를 옮겨 적음. 동작 규칙은 바뀌지 않음) |
+| 2026-12-10 | 지표 추가: 개념 맞음(4.7), category별 틀린 지적 후보(4.8), 처리 시간 기준 120초(4.9), 반복 실행 요약(4.10). R-E-31 불변식, 5.3절 출력·`eval.md` 열 추가, 승인 |

@@ -1,4 +1,4 @@
-// 명세: docs/specs/eval-testsets.md 3·4절
+// 명세: docs/specs/eval-testsets.md 3·4절 (4.7~4.10절 포함)
 // 가짜 정답·키워드·지적만 쓴다. 실제 테스트 세트 파일과 API는 쓰지 않는다.
 import { describe, expect, it } from "vitest";
 import {
@@ -9,6 +9,9 @@ import {
   parsePageRange,
   scoreRun,
   sumUsage,
+  summarizeRuns,
+  TIME_LIMIT_SECONDS,
+  timeCheck,
   validateEvalInput,
   type KeyFile,
   type Keywords,
@@ -302,6 +305,7 @@ describe("정답별 판정 (R-E-20~25)", () => {
     const r = score([]);
     expect(answer(r, "k2")).toMatchObject({
       found: false,
+      conceptFound: false,
       categoryMatch: false,
       matchedIndices: [],
       duplicates: 0,
@@ -348,12 +352,14 @@ describe("실행 지표 (4.4절, R-E-30)", () => {
     expect(score(issues).totals).toEqual({
       answers: 3,
       found: 2,
+      conceptFound: 3, // k1·k2 찾음 + k3 쪽 불일치
       categoryMatched: 1,
       categoryAgreement: 0.5,
       matched: 3,
       candidates: 1,
       pageMismatches: 1,
       falsePositives: 2,
+      extraIssues: { essential: 2, supplement: 0, optional: 0 },
       duplicates: 1,
     });
   });
@@ -361,6 +367,12 @@ describe("실행 지표 (4.4절, R-E-30)", () => {
     const t = score(issues).totals;
     expect(t.matched + t.candidates + t.pageMismatches + t.falsePositives).toBe(issues.length);
     expect(t.matched).toBe(t.found + t.duplicates);
+  });
+  it("R-E-31: 찾은 수 ≤ 개념 맞음 수 ≤ 정답 수, category별 틀린 후보 합 = 틀린 후보 수", () => {
+    const t = score(issues).totals;
+    expect(t.found).toBeLessThanOrEqual(t.conceptFound);
+    expect(t.conceptFound).toBeLessThanOrEqual(t.answers);
+    expect(t.extraIssues.essential + t.extraIssues.supplement + t.extraIssues.optional).toBe(t.falsePositives);
   });
   it("찾은 수가 0이면 중요도 일치는 null", () => {
     const t = score([iss({ concept: "무관", sourcePage: 1 })]).totals;
@@ -530,5 +542,216 @@ describe("토큰과 비용 (R-E-50~52)", () => {
   });
   it("항목이 없으면 0", () => {
     expect(estimateCost([])).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4.7절 개념 맞음
+// ---------------------------------------------------------------------------
+
+describe("개념 맞음 (R-E-60~62)", () => {
+  it("R-E-60: 정답 일치 지적이 있으면 개념 맞음", () => {
+    const r = score([iss({ concept: "알파", sourcePage: 10 })]);
+    expect(answer(r, "k1")).toMatchObject({ found: true, conceptFound: true });
+    expect(r.totals.conceptFound).toBe(1);
+  });
+  it("R-E-60: 쪽 불일치 지적만 있어도 개념 맞음 (찾음은 아님)", () => {
+    const r = score([iss({ concept: "Gamma", sourcePage: 2 })]);
+    expect(kindOf(r, 0)).toEqual({ kind: "pageMismatch", answerId: "k3" });
+    expect(answer(r, "k3")).toMatchObject({ found: false, conceptFound: true });
+    expect(r.totals).toMatchObject({ found: 0, conceptFound: 1 });
+  });
+  it("R-E-60: suggestedText에만 키워드가 있는 쪽 불일치도 개념 맞음", () => {
+    const r = score([iss({ concept: "다른 말", suggestedText: "베타 결합은 …", sourcePage: 50 })]);
+    expect(answer(r, "k2").conceptFound).toBe(true);
+  });
+  it("R-E-60: 찾음 후보(쪽만 맞음)만 있으면 개념 맞음이 아니다", () => {
+    const r = score([iss({ concept: "다른 것", sourcePage: 31 })]);
+    expect(kindOf(r, 0)).toEqual({ kind: "candidate", answerId: "k3" });
+    expect(answer(r, "k3").conceptFound).toBe(false);
+    expect(r.totals.conceptFound).toBe(0);
+  });
+  it("R-E-60: 틀린 지적 후보만 있으면 아무 정답도 개념 맞음이 아니다", () => {
+    const r = score([iss({ concept: "무관", sourcePage: 3 })]);
+    expect(r.answers.every((a) => !a.conceptFound)).toBe(true);
+    expect(r.totals.conceptFound).toBe(0);
+  });
+  it("R-E-60·61: 정답 일치와 쪽 불일치가 여러 개여도 정답 하나는 1번만 센다", () => {
+    const r = score([
+      iss({ concept: "알파", sourcePage: 10 }),
+      iss({ concept: "alpha", sourcePage: 50 }),
+      iss({ concept: "알파 또", sourcePage: 60 }),
+    ]);
+    expect(answer(r, "k1").conceptFound).toBe(true);
+    expect(r.totals.conceptFound).toBe(1);
+  });
+  it("R-E-61: 여러 정답을 각각 센다", () => {
+    const r = score([
+      iss({ concept: "알파", sourcePage: 10 }), // k1 일치
+      iss({ concept: "베타 결합", sourcePage: 50 }), // k2 쪽 불일치
+    ]);
+    expect(r.totals).toMatchObject({ found: 1, conceptFound: 2 });
+    expect(answer(r, "k3").conceptFound).toBe(false);
+  });
+  it("R-E-62: k1 쪽 범위 안의 k3 키워드 지적은 k1 찾음 후보 → k1·k3 모두 개념 맞음이 아니다", () => {
+    const r = score([iss({ concept: "Gamma", sourcePage: 10 })]);
+    expect(kindOf(r, 0)).toEqual({ kind: "candidate", answerId: "k1" });
+    expect(answer(r, "k1").conceptFound).toBe(false);
+    expect(answer(r, "k3").conceptFound).toBe(false);
+  });
+  it("R-E-62: 쪽 불일치 지적은 중요도 일치·중복 지적 수에 영향을 주지 않는다", () => {
+    const r = score([
+      iss({ concept: "베타 결합", sourcePage: 20, category: "essential" }), // k2 일치, 중요도 틀림
+      iss({ concept: "베타 결합", sourcePage: 50, category: "supplement" }), // k2 쪽 불일치, 중요도는 맞지만 안 봄
+    ]);
+    expect(answer(r, "k2")).toMatchObject({
+      found: true,
+      conceptFound: true,
+      categoryMatch: false,
+      duplicates: 0,
+      matchedIndices: [0],
+      representativeCategory: "essential",
+    });
+    expect(r.totals.duplicates).toBe(0);
+  });
+  it("R-E-31: 찾은 수 ≤ 개념 맞음 수 ≤ 정답 수 (여러 경우)", () => {
+    const cases: Issue[][] = [
+      [],
+      [iss({ concept: "알파", sourcePage: 10 })],
+      [iss({ concept: "Gamma", sourcePage: 2 }), iss({ concept: "베타 결합", sourcePage: 20 })],
+      [
+        iss({ concept: "알파", sourcePage: 10 }),
+        iss({ concept: "알파", sourcePage: 99 }),
+        iss({ concept: "베타 결합", sourcePage: 20 }),
+        iss({ concept: "Gamma", sourcePage: 30 }),
+      ],
+    ];
+    for (const issues of cases) {
+      const t = score(issues).totals;
+      expect(t.found).toBeLessThanOrEqual(t.conceptFound);
+      expect(t.conceptFound).toBeLessThanOrEqual(t.answers);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4.8절 category별 틀린 지적 후보
+// ---------------------------------------------------------------------------
+
+describe("category별 틀린 지적 후보 (R-E-65)", () => {
+  it("R-E-65: 지적이 없으면 세 키 모두 0", () => {
+    expect(score([]).totals.extraIssues).toEqual({ essential: 0, supplement: 0, optional: 0 });
+  });
+  it("R-E-65: 틀린 지적 후보(R-E-13)만 category별로 센다", () => {
+    const r = score([
+      iss({ concept: "무관 1", sourcePage: 1, category: "essential" }), // 틀린 후보
+      iss({ concept: "무관 2", sourcePage: 2, category: "optional" }), // 틀린 후보
+      iss({ concept: "무관 3", sourcePage: 3, category: "optional" }), // 틀린 후보
+      iss({ concept: "다른 것", sourcePage: 31, category: "supplement" }), // k3 찾음 후보 → 제외
+      iss({ concept: "Gamma", sourcePage: 50, category: "supplement" }), // k3 쪽 불일치 → 제외
+      iss({ concept: "알파", sourcePage: 10, category: "supplement" }), // k1 일치 → 제외
+      iss({ concept: "알파 2", sourcePage: 11, category: "supplement" }), // k1 중복 → 제외
+    ]);
+    expect(r.totals.extraIssues).toEqual({ essential: 1, supplement: 0, optional: 2 });
+    expect(r.totals.falsePositives).toBe(3);
+    expect(r.totals.duplicates).toBe(1);
+  });
+  it("R-E-65: 세 category를 모두 센다", () => {
+    const r = score([
+      iss({ concept: "무관 1", sourcePage: 1, category: "supplement" }),
+      iss({ concept: "무관 2", sourcePage: 2, category: "essential" }),
+      iss({ concept: "무관 3", sourcePage: 3, category: "optional" }),
+      iss({ concept: "무관 4", sourcePage: 4, category: "supplement" }),
+    ]);
+    expect(r.totals.extraIssues).toEqual({ essential: 1, supplement: 2, optional: 1 });
+  });
+  it("R-E-31: category별 합 = 틀린 지적 후보 수 (여러 경우)", () => {
+    const cases: Issue[][] = [
+      [],
+      [iss({ concept: "알파", sourcePage: 10 })],
+      [iss({ concept: "무관", sourcePage: 1, category: "optional" }), iss({ concept: "Gamma", sourcePage: 2 })],
+      [
+        iss({ concept: "무관 a", sourcePage: 1, category: "essential" }),
+        iss({ concept: "무관 b", sourcePage: 2, category: "supplement" }),
+        iss({ concept: "다른 것", sourcePage: 20, category: "optional" }),
+        iss({ concept: "무관 c", sourcePage: 3, category: "optional" }),
+      ],
+    ];
+    for (const issues of cases) {
+      const t = score(issues).totals;
+      const e = t.extraIssues;
+      expect(Object.keys(e).sort()).toEqual(["essential", "optional", "supplement"]);
+      expect(e.essential + e.supplement + e.optional).toBe(t.falsePositives);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4.9절 처리 시간
+// ---------------------------------------------------------------------------
+
+describe("timeCheck (R-E-70~72)", () => {
+  it("R-E-70: 기준은 120초", () => {
+    expect(TIME_LIMIT_SECONDS).toBe(120);
+  });
+  it("R-E-71: 기준 이내면 overLimit false, 입력과 기준을 함께 돌려준다", () => {
+    expect(timeCheck(95.4, 40)).toEqual({ seconds: 95.4, pageCount: 40, limitSeconds: 120, overLimit: false });
+  });
+  it("R-E-71: 120초 정각은 이내", () => {
+    expect(timeCheck(120, 40).overLimit).toBe(false);
+  });
+  it("R-E-71: 120초를 넘으면 overLimit true", () => {
+    expect(timeCheck(120.01, 40)).toEqual({ seconds: 120.01, pageCount: 40, limitSeconds: 120, overLimit: true });
+  });
+  it("R-E-70: 쪽수와 상관없이 기준은 120초", () => {
+    expect(timeCheck(130, 10)).toMatchObject({ limitSeconds: 120, overLimit: true });
+    expect(timeCheck(110, 80)).toMatchObject({ limitSeconds: 120, overLimit: false });
+    expect(timeCheck(110, 0)).toMatchObject({ limitSeconds: 120, overLimit: false });
+  });
+  it("0초는 이내", () => {
+    expect(timeCheck(0, 40).overLimit).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4.10절 반복 실행 요약
+// ---------------------------------------------------------------------------
+
+describe("summarizeRuns (R-E-80~82)", () => {
+  it("R-E-80: 최소·최대·평균·개수", () => {
+    expect(summarizeRuns([3, 1, 2])).toEqual({ min: 1, max: 3, mean: 2, n: 3 });
+  });
+  it("R-E-80: 값 하나", () => {
+    expect(summarizeRuns([7])).toEqual({ min: 7, max: 7, mean: 7, n: 1 });
+  });
+  it("R-E-80: 평균은 반올림하지 않는다", () => {
+    expect(summarizeRuns([1, 2, 2])?.mean).toBe(5 / 3);
+  });
+  it("R-E-80: 0은 값으로 센다 (null과 다르다)", () => {
+    expect(summarizeRuns([0, 0])).toEqual({ min: 0, max: 0, mean: 0, n: 2 });
+  });
+  it("R-E-80: null은 빼고 계산한다 (n도 null 제외)", () => {
+    expect(summarizeRuns([null, 0.5, 1, null])).toEqual({ min: 0.5, max: 1, mean: 0.75, n: 2 });
+  });
+  it("R-E-81: 빈 배열이면 null", () => {
+    expect(summarizeRuns([])).toBeNull();
+  });
+  it("R-E-81: 모두 null이면 null", () => {
+    expect(summarizeRuns([null, null])).toBeNull();
+  });
+  it("R-E-82: 인자를 바꾸지 않는다", () => {
+    const values = [3, null, 1, 2];
+    summarizeRuns(values);
+    expect(values).toEqual([3, null, 1, 2]);
+    expect(() => summarizeRuns(Object.freeze([2, 1]))).not.toThrow();
+  });
+  it("실행 결과에 쓰기: 개념 맞음 수와 중요도 일치율", () => {
+    const runs = [
+      score([iss({ concept: "알파", sourcePage: 10 })]),
+      score([iss({ concept: "알파", sourcePage: 10 }), iss({ concept: "Gamma", sourcePage: 2 })]),
+      score([]),
+    ];
+    expect(summarizeRuns(runs.map((r) => r.totals.conceptFound))).toEqual({ min: 0, max: 2, mean: 1, n: 3 });
+    expect(summarizeRuns(runs.map((r) => r.totals.categoryAgreement))).toEqual({ min: 1, max: 1, mean: 1, n: 2 });
   });
 });
