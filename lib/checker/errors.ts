@@ -62,3 +62,22 @@ export class ClaudeTruncatedError extends Error {
     this.name = "ClaudeTruncatedError";
   }
 }
+
+export type ClaudeUnavailableReason = "billing" | "auth";
+
+/**
+ * 크레딧 부족(billing), API 키 인증·권한 실패(auth). 다시 보내도 성공하지 않는다.
+ * 명세: docs/specs/claude-client.md 5.5, R-CL-37~38. 메시지에 SDK 오류 내용을 넣지 않는다
+ */
+export class ClaudeUnavailableError extends Error {
+  readonly code = "CLAUDE_UNAVAILABLE" as const;
+  readonly reason: ClaudeUnavailableReason;
+  /** 원래 SDK 오류의 HTTP 상태 */
+  readonly status: number;
+  constructor(reason: ClaudeUnavailableReason, status: number) {
+    super(`Claude API를 지금 사용할 수 없습니다(원인: ${reason}, 상태: ${status}).`);
+    this.name = "ClaudeUnavailableError";
+    this.reason = reason;
+    this.status = status;
+  }
+}

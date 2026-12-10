@@ -51,7 +51,8 @@ export function parseCheckRequest(body: unknown): CheckRequest;
 export { isClaudeApiError } from "./anthropicClient";
 
 // route가 돌려주는 code (소문자 snake_case). requireUser·verifyCheck의 code는 C가 정하며 그대로 전달한다
-export type CheckRouteErrorCode =
+// route 파일 안에서만 쓰는 타입(내보내지 않음, Next route 파일 규칙)
+type CheckRouteErrorCode =
   | "invalid_request"
   | "claude_refused"
   | "claude_output_invalid"
@@ -196,3 +197,4 @@ export type CheckRouteErrorCode =
 |---|---|---|
 | 2026-12-10 | 초안. 순서 `requireUser → JSON → verifyCheck → 형식 검사 → checkSection`, route `code` 소문자 통일, 크레딧·인증 오류는 503 `service_unavailable`(분류는 `anthropicClient`의 `ClaudeUnavailableError`). | A 강지원 |
 | 2026-12-10 | 미결 결정: `ClaudeConfigError`도 다시 보내도 성공하지 않으므로 500 `claude_config_invalid` 대신 503 `service_unavailable`로 매핑(R-RT-33, 6절 9행). 원인은 로그의 클래스 이름으로 구분(R-RT-41). 요청 크기 상한은 route에서 두지 않고 비전 입력 작업 때 다시 정함(9절). | A 강지원 |
+| 2026-12-10 | 4절: `CheckRouteErrorCode`를 route 파일 안에서만 쓰는 타입으로 바꿈(내보내지 않음). Next route 파일은 HTTP 메서드와 설정값 외의 export를 두지 않는 규칙에 맞춤. | A 강지원 |

@@ -1,12 +1,12 @@
 // Anthropic SDK로 ClaudeClient를 구현한다. 명세: docs/specs/claude-client.md
 // 이 파일에는 "server-only"를 넣지 않는다(테스트·스모크 스크립트에서 불러오기 위해). route는 server.ts로만 가져온다 (R-CL-08).
-import Anthropic from "@anthropic-ai/sdk";
+import Anthropic, { APIError } from "@anthropic-ai/sdk";
 import type {
   BetaMessage,
   MessageCreateParamsNonStreaming,
 } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import type { ClaudeCallOptions, ClaudeClient, ClaudeRequest, ClaudeResponse } from "./claudeClient";
-import { ClaudeConfigError, ClaudeRefusalError, ClaudeTruncatedError } from "./errors";
+import { ClaudeConfigError, ClaudeRefusalError, ClaudeTruncatedError, ClaudeUnavailableError } from "./errors";
 import { MAX_RETRIES, REQUEST_TIMEOUT_MS } from "./limits";
 import { OUTPUT_SCHEMA } from "./prompt";
 
@@ -133,9 +133,39 @@ export function createAnthropicClaudeClient(options: {
       const requestOptions = callOptions
         ? { timeout: callOptions.timeoutMs, signal: callOptions.signal }
         : { timeout: REQUEST_TIMEOUT_MS };
-      // R-CL-18, R-CL-35: SDK 오류는 감싸지 않고 그대로 전달한다
-      const message = await sdk.beta.messages.create(buildMessageParams(req, config), requestOptions);
+      let message: BetaMessage;
+      try {
+        // R-CL-18: create는 정확히 1번
+        message = await sdk.beta.messages.create(buildMessageParams(req, config), requestOptions);
+      } catch (e) {
+        // R-CL-35: 다시 보내도 성공하지 않는 오류만 바꾸고, 나머지는 감싸지 않고 그대로 전달한다
+        throw classifyUnavailable(e) ?? e;
+      }
       return parseMessage(message);
     },
   };
+}
+
+
+const CREDIT_TOO_LOW = /credit balance is too low/i;
+
+/**
+ * R-CL-37: SDK 오류 중 다시 보내도 성공하지 않는 것(인증·권한 실패, 크레딧 부족)을 가려낸다. 순수 함수.
+ * 위에서부터 먼저 맞는 조건을 쓴다. ④(메시지 문구)는 실제로 받은 400 크레딧 부족 응답 때문에 둔 보조 조건이다.
+ */
+export function classifyUnavailable(err: unknown): ClaudeUnavailableError | null {
+  if (!(err instanceof APIError)) return null;
+  const status = err.status;
+  if (status === 401 || status === 403) return new ClaudeUnavailableError("auth", status);
+  if (status === 402) return new ClaudeUnavailableError("billing", status);
+  if (err.type === "billing_error") return new ClaudeUnavailableError("billing", status ?? 0);
+  if (status === 400 && CREDIT_TOO_LOW.test(err.apiMessage ?? err.message)) {
+    return new ClaudeUnavailableError("billing", status);
+  }
+  return null;
+}
+
+/** R-CL-39: SDK의 APIError(연결 오류 등 하위 클래스 포함)인지. route가 SDK를 import하지 않고 구분하게 한다 */
+export function isClaudeApiError(e: unknown): boolean {
+  return e instanceof APIError;
 }
