@@ -153,10 +153,13 @@ beforeEach(() => {
   createAnthropicClaudeClient.mockReset().mockReturnValue(CLIENT);
   info = vi.spyOn(console, "info").mockImplementation(() => {});
   error = vi.spyOn(console, "error").mockImplementation(() => {});
+  // 기본은 이미지 입력 꺼짐(변수 없음). 켜짐이 필요한 테스트만 "true"로 바꾼다 (R-RT-12)
+  vi.stubEnv("CHECK_VISION_ENABLED", undefined);
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 // ---------------------------------------------------------------------------
@@ -346,7 +349,7 @@ describe("5.3 오류 매핑", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 비전 입력 1-a: 이미지 크기 초과 (R-RT-26, 27, 36, 6절 5행)
+// 비전 입력 1-a: 이미지 크기 초과 (R-RT-26, 27, 36, 6절 6행). 이미지 입력 켜짐("true")에서 본다
 // ---------------------------------------------------------------------------
 
 /** 디코딩 크기가 n바이트이고 FF D8 FF로 시작하는 JPEG 모양 base64. 끝에 표식 바이트를 넣지 않고 길이만 맞춘다 */
@@ -359,6 +362,10 @@ function jpegBase64(n: number): string {
 }
 
 describe("비전 입력: 413과 이미지 회귀", () => {
+  beforeEach(() => {
+    vi.stubEnv("CHECK_VISION_ENABLED", "true");
+  });
+
   it("R-RT-36 이미지 한 장이 300,001바이트 → 413 payload_too_large, verifyCheck 1회, client·checkSection 0회", async () => {
     const body = requestBody();
     body.lecture.images = [{ page: 1, mediaType: "image/jpeg", data: jpegBase64(300_001) }];
@@ -406,6 +413,96 @@ describe("비전 입력: 413과 이미지 회귀", () => {
     const text = logged(info) + logged(error);
     expect(text).not.toContain(marker);
     expect(text).not.toContain(data.slice(0, 40));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 이미지 입력 스위치 (R-RT-11, 12, 6절 4행)
+// ---------------------------------------------------------------------------
+
+const IMAGES_NOT_ALLOWED = { error: "이미지 입력은 사용할 수 없습니다.", code: "images_not_allowed" };
+
+describe("이미지 입력 스위치: CHECK_VISION_ENABLED", () => {
+  it("R-RT-11 꺼짐(변수 없음) + 정상 이미지 1장 → 400 images_not_allowed, verifyCheck 1회, client·checkSection 0회", async () => {
+    const body = requestBody();
+    body.lecture.images = [{ page: 1, mediaType: "image/jpeg", data: jpegBase64(1000) }];
+    const { response } = await post(body);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toStrictEqual(IMAGES_NOT_ALLOWED);
+    expect(verifyCheck).toHaveBeenCalledTimes(1);
+    expect(createAnthropicClaudeClient).not.toHaveBeenCalled();
+    expect(checkSection).not.toHaveBeenCalled();
+  });
+
+  it("R-RT-11 꺼짐 + 크기 한도를 넘는 이미지 → 413이 아니라 400 images_not_allowed", async () => {
+    const body = requestBody();
+    body.lecture.images = [{ page: 1, mediaType: "image/jpeg", data: jpegBase64(300_001) }];
+    const { response } = await post(body);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toStrictEqual(IMAGES_NOT_ALLOWED);
+    expect(checkSection).not.toHaveBeenCalled();
+  });
+
+  it("R-RT-11 꺼짐 + images: [] → 지금과 같다 (200, checkSection 1회)", async () => {
+    const body = requestBody();
+    body.lecture.images = [];
+    const { response } = await post(body);
+    expect(response.status).toBe(200);
+    expect(checkSection).toHaveBeenCalledTimes(1);
+  });
+
+  it("R-RT-11 꺼짐 + images 없음 → 지금과 같다 (200, checkSection 1회)", async () => {
+    const { response } = await post(requestBody());
+    expect(response.status).toBe(200);
+    expect(checkSection).toHaveBeenCalledTimes(1);
+  });
+
+  it("R-RT-11 꺼짐 + images가 배열이 아님 → 400 invalid_request (이 행에 해당하지 않음)", async () => {
+    const body = requestBody();
+    body.lecture.images = { page: 1 };
+    const { response } = await post(body);
+    expect(response.status).toBe(400);
+    expect((await response.json()).code).toBe("invalid_request");
+    expect(checkSection).not.toHaveBeenCalled();
+  });
+
+  it("R-RT-11·27·42 거절 응답·로그에 이미지 data가 없고, console.error 1회에 code가 있다", async () => {
+    const body = requestBody();
+    const data = jpegBase64(1000);
+    body.lecture.images = [{ page: 1, mediaType: "image/jpeg", data }];
+    const { response } = await post(body);
+    const text = await response.text();
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(logged(error)).toContain("images_not_allowed");
+    const all = text + logged(info) + logged(error);
+    expect(all).not.toContain(data.slice(0, 40));
+    for (const marker of LEAK_MARKERS) expect(all).not.toContain(marker);
+  });
+
+  it.each(["false", "TRUE", "1", "", " true"])("R-RT-12 변수 값 %j → 꺼짐 (400 images_not_allowed)", async (value) => {
+    vi.stubEnv("CHECK_VISION_ENABLED", value);
+    const body = requestBody();
+    body.lecture.images = [{ page: 1, mediaType: "image/jpeg", data: jpegBase64(1000) }];
+    const { response } = await post(body);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toStrictEqual(IMAGES_NOT_ALLOWED);
+    expect(checkSection).not.toHaveBeenCalled();
+  });
+
+  it("R-RT-12 변수 값 \"true\" → 켜짐 (200, checkSection 첫 인자에 같은 images)", async () => {
+    vi.stubEnv("CHECK_VISION_ENABLED", "true");
+    const body = requestBody();
+    const data = jpegBase64(1000);
+    body.lecture.images = [{ page: 1, mediaType: "image/jpeg", data }];
+    const { response } = await post(body);
+    expect(response.status).toBe(200);
+    expect(checkSection).toHaveBeenCalledTimes(1);
+    const [input] = checkSection.mock.calls[0] as [{ lecture: { images: unknown } }, unknown];
+    expect(input.lecture.images).toStrictEqual([{ page: 1, mediaType: "image/jpeg", data }]);
+  });
+
+  it("R-RT-31 images_not_allowed는 소문자 snake_case", () => {
+    expect(IMAGES_NOT_ALLOWED.code).toMatch(/^[a-z_]+$/);
   });
 });
 

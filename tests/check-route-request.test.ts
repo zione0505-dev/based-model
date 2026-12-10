@@ -1,6 +1,6 @@
 // 명세: docs/specs/check-route.md 5.2 (parseCheckRequest, R-RT-20~23)
 // 순수 함수 테스트. 네트워크·API를 쓰지 않는다. 강의록·정리본은 실제 학습자료가 아닌 [예시] 문장을 쓴다.
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { CheckInputError, CheckPayloadTooLargeError } from "../lib/checker/errors";
 import { MAX_IMAGE_BYTES, MAX_IMAGES, MAX_IMAGES_BASE64_TOTAL } from "../lib/checker/limits";
 import { parseCheckRequest } from "../lib/checker/request";
@@ -333,5 +333,17 @@ describe("R-RT-27 이미지 오류 메시지", () => {
     expect(e2.message).not.toContain(data.slice(0, 40));
     expect(e2.message).not.toContain("300001");
     expect(e2.message).not.toContain("300,001");
+  });
+});
+
+describe("R-RT-12 parseCheckRequest는 스위치를 읽지 않는다", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each([undefined, "false"])("CHECK_VISION_ENABLED가 %j여도 정상 이미지를 통과시킨다", (value) => {
+    vi.stubEnv("CHECK_VISION_ENABLED", value);
+    const out = parseCheckRequest(withImages([img(1)]));
+    expect(out.lecture.images).toStrictEqual([img(1)]);
   });
 });
