@@ -11,6 +11,7 @@
     "lint": "eslint",
     "test": "vitest run",
     "smoke:check": "tsx --env-file=.env.local scripts/smoke-check.ts",
+    "eval": "tsx --env-file=.env.local scripts/eval-testsets.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
