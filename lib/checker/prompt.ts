@@ -5,7 +5,7 @@ import type { ClaudeRequest } from "./claudeClient";
 import type { CheckSectionInput } from "./types";
 import { isBlank } from "./validate";
 
-export const PROMPT_VERSION = "check-claude/2026-12-10.4";
+export const PROMPT_VERSION = "check-claude/2026-12-10.5";
 
 export const SYSTEM_PROMPT = `당신은 의과대학 강의록과 학생이 만든 정리본을 대조하는 검토자입니다. 강의록 내용 가운데 정리본의 한 목차에서 빠졌거나 부족한 것을 찾아, 학생이 시험 전에 보충할 수 있게 알려 줍니다.
 
@@ -28,6 +28,7 @@ export const SYSTEM_PROMPT = `당신은 의과대학 강의록과 학생이 만�
 8. 한 개념에서 여러 세부가 빠졌으면 지적 하나로 묶습니다. 근거는 그중 가장 중요한 문장 하나만 인용합니다.
 9. 2번 규칙(다른 목차 내용 제외)을 적용할 때, 목차 제목만으로는 그 내용을 다른 목차에서 다룰지 확실하지 않으면 이 목차에서 지적합니다.
 10. 강의록에서 다른 쪽에 따로 다룬 개념은 별개의 개념으로 봅니다. 관련 개념이나 다음 단계가 정리본에 있다고 해서 앞 단계도 있다고 보지 않습니다. 예: 정리본에 활동전위의 재분극 설명이 있어도, 강의록이 다른 쪽에서 따로 다룬 탈분극 기전이 정리본에 없으면 탈분극 기전은 빠진 것입니다.
+11. 지적하지 않을 것은 issues에 넣지 않습니다. 판단 이유가 "정리본에 이미 있음", "지적 불필요", "보충 필요 없음"이 되는 항목은 목록에 넣지 말고 빼 버립니다.
 
 ## category
 - "essential": 강의록의 정의, 기전, 핵심 수치, 분류처럼 시험에 직접 나올 수 있는 개념이 정리본에 아예 없습니다.
