@@ -62,7 +62,7 @@
 
 ### 오류 코드
 
-body는 `{ "error": string, "code": string }`이다. 429만 `remaining`, `resetAt`이 더 붙는다.
+body는 `{ "error": string, "code": string }`이다. 429 `daily_limit`만 `remaining`, `resetAt`이 더 붙는다.
 
 | 상태 | `code` | API | 언제 | 화면 처리 |
 |---|---|---|---|---|
@@ -77,10 +77,21 @@ body는 `{ "error": string, "code": string }`이다. 429만 `remaining`, `resetA
 | 409 | `check_expired` | check | `checkId`를 발급한 지 24시간이 지남 | 검사를 처음부터 다시 시작 |
 | 400 | `section_out_of_range` | check | 목차 번호가 start 때 등록한 `sectionCount`보다 큼 | 재시도하지 않음 |
 | 400 | `outline_mismatch` | check | `outline` 길이가 등록한 `sectionCount`와 다름 | 재시도하지 않음 |
-| 429 | `section_retry_limit` | check | 이 단원을 이미 3번 호출함 (재시도 포함) | 그 단원만 실패로 표시, "다시 검사" 버튼을 숨긴다 |
+| 429 | `section_retry_limit` | check | 이 단원을 이미 3번 호출함 (재시도 포함) | 문구 "이 단원은 다시 검사할 수 있는 횟수를 다 썼어요. 나머지 단원 결과는 그대로 볼 수 있어요." 동작: 그 단원만 회색(검사 불가)으로 바꾸고 "다시 검사" 버튼을 숨긴다. 다른 단원은 계속 진행한다. 재시도하지 않는다 |
 
 - 400·404·409·429(check)는 `verifyCheck`가 돌려준다. 형식 오류·범위 밖·만료·없는 검사는 호출 횟수를 올리지 않고, 확인을 통과한 호출만 1번으로 센다(그 뒤 검사 엔진이 실패해도 센다).
 - 검사 엔진 자체의 오류(Claude 거절·시간 초과 등)와 그 `code`는 A가 정의한다 (`POST /api/check` 절).
+
+### 429 구분
+
+`429`는 아래 두 경우에만 나온다. 상태 코드만으로는 둘을 구분할 수 없으므로 화면은 **반드시 body의 `code`로 구분한다.** 둘 다 재시도하지 않는다.
+
+| `code` | 나오는 API | 언제 | 범위 | 화면 처리 |
+|---|---|---|---|---|
+| `daily_limit` | `POST /api/check/start`에서만 | 오늘(한국 시간) 이미 5회 시작함 | 새 검사 시작 전체 | `resetAt`(다음 한국 자정)을 보여 준다. body에 `remaining`, `resetAt`이 붙는다 |
+| `section_retry_limit` | `POST /api/check`에서만 | 그 단원을 재시도 포함 3번 넘게 호출함 | 그 단원 하나 (다른 단원은 계속) | 문구 "이 단원은 다시 검사할 수 있는 횟수를 다 썼어요. 나머지 단원 결과는 그대로 볼 수 있어요." 동작: 그 단원만 회색(검사 불가)으로 바꾸고 "다시 검사" 버튼을 숨긴다. 다른 단원은 계속 진행한다 |
+
+- Anthropic API가 돌려준 `429`는 그대로 내보내지 않는다. A가 정한 변환 규칙을 따른다(`docs/specs/check-route.md` R-RT-34: SDK 재시도 뒤에도 남은 429는 `502 claude_upstream_error`).
 
 ## POST /api/check/start — 담당 C
 
@@ -127,7 +138,7 @@ body는 `{ "error": string, "code": string }`이다. 429만 `remaining`, `resetA
 
 목차 하나를 동기 방식으로 검사한다. 요청 타입은 `CheckRequest`, 응답 타입은 `SectionCheckResult`이다.
 
-로그인 필수 API이며, 로그인하지 않으면 `401`을 돌려준다. 하루 검사 횟수는 `/api/check/start`에서 막으므로 이 API는 `429`를 쓰지 않는다(위의 "로그인과 권한" 참고).
+로그인 필수 API이며, 로그인하지 않으면 `401`을 돌려준다. 하루 검사 횟수는 `/api/check/start`에서 막는다(위의 "로그인과 권한" 참고). 이 API의 `429`는 `section_retry_limit`(단원당 재시도 포함 3회 초과)일 때만 쓰며, 재시도하면 안 되는 오류다. 근거(`docs/specs/check-route.md`): R-RT-05(`verifyCheck`의 `429 section_retry_limit` 응답을 바꾸지 않고 그대로 전달), R-RT-34(Anthropic API의 429·5xx는 SDK 재시도 뒤 `502 claude_upstream_error`로 변환). 429는 `code`로 구분한다(위의 "429 구분").
 
 핸들러 맨 앞(입력 검사·Claude 호출보다 먼저)에서 로그인과 `checkId`를 확인한다. `verifyCheck`는 C가 `lib/db/checks.ts`에 둔다.
 
