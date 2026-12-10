@@ -13,14 +13,12 @@ import { randomBytes } from "node:crypto";
 
 import { createAnthropicClaudeClient, DEFAULT_MODEL } from "../lib/checker/anthropicClient";
 import type { ClaudeClient } from "../lib/checker/claudeClient";
-import { checkSection } from "../lib/checker/checkSection";
-import { CheckInputError, ClaudeConfigError, ClaudeRefusalError } from "../lib/checker/errors";
 import { PROMPT_VERSION } from "../lib/checker/prompt";
-import { DROP_REASONS, type CheckLog, type CheckSectionInput, type DropReason } from "../lib/checker/types";
+import { DROP_REASONS, type CheckSectionInput, type DropReason } from "../lib/checker/types";
 import { extractLecturePages, extractNoteParagraphs, type ExtractedLecture, type FileLike } from "../shared/extractPages.node";
-import { failedSectionResult, mergeResults } from "../shared/mergeResults";
+import { mergeResults } from "../shared/mergeResults";
 import { splitSections, type SplitSectionsResult } from "../shared/sections";
-import type { Category, Issue, SectionCheckResult } from "../shared/types";
+import type { Category, Issue } from "../shared/types";
 import {
   categoryFlips,
   estimateCost,
@@ -39,6 +37,7 @@ import {
   type RunStat,
   type TimeCheck,
 } from "./eval/score";
+import { abortLine, EvalAbortError, evalAbortReason, runAllSections, type SectionOutcome } from "./eval/run";
 
 // ---------------------------------------------------------------------------
 // 경로와 명령줄
@@ -163,57 +162,13 @@ function lectureInfo(s: LoadedSet): LectureInfo {
 // 단원 검사 (5.2절 5~8단계)
 // ---------------------------------------------------------------------------
 
-type SectionOutcome = {
-  sectionId: string;
-  result: SectionCheckResult;
-  /** 성공한 시도의 로그. 실패하면 null */
-  log: CheckLog | null;
-  attempts: number;
-  error: string | null;
-};
+// 단원 실행(재시도·전체 중단)은 scripts/eval/run.ts (5.2절 6~7단계, 4.11절)
 
 function describeError(e: unknown): string {
   if (!(e instanceof Error)) return String(e);
   const extra = e as Error & { code?: unknown; status?: unknown };
   const tag = extra.code ?? extra.status;
   return tag === undefined ? `${e.name}: ${e.message}` : `${e.name} (${String(tag)}): ${e.message}`;
-}
-
-/** 5.2절 7단계: 입력·거절 오류는 재시도하지 않고, 설정 오류는 전체 중단, 그 밖은 1번 재시도 */
-async function runSection(input: CheckSectionInput, client: ClaudeClient): Promise<SectionOutcome> {
-  const sectionId = input.section.id;
-  for (let attempt = 1; ; attempt++) {
-    try {
-      const { result, log } = await checkSection(input, client);
-      console.log(`  ${sectionId} 완료 (지적 ${result.issues.length}개${attempt > 1 ? ", 재시도 후" : ""})`);
-      return { sectionId, result, log, attempts: attempt, error: null };
-    } catch (e) {
-      if (e instanceof ClaudeConfigError) throw e;
-      const retryable = !(e instanceof CheckInputError || e instanceof ClaudeRefusalError);
-      if (retryable && attempt < 2) {
-        console.log(`  ${sectionId} 실패, 1번 다시 시도: ${describeError(e)}`);
-        continue;
-      }
-      console.log(`  ${sectionId} 실패: ${describeError(e)}`);
-      return { sectionId, result: failedSectionResult(input.checkId, sectionId), log: null, attempts: attempt, error: describeError(e) };
-    }
-  }
-}
-
-/** 첫 단원 단독, 응답 뒤 나머지는 최대 2개씩 동시에. 결과는 입력 순서 */
-async function runAllSections(inputs: CheckSectionInput[], client: ClaudeClient): Promise<SectionOutcome[]> {
-  const out: SectionOutcome[] = new Array(inputs.length);
-  if (inputs.length === 0) return out;
-  out[0] = await runSection(inputs[0], client);
-  let next = 1;
-  const worker = async () => {
-    while (next < inputs.length) {
-      const i = next++;
-      out[i] = await runSection(inputs[i], client);
-    }
-  };
-  await Promise.all([worker(), worker()]);
-  return out;
 }
 
 function today(): string {
@@ -674,7 +629,13 @@ async function main(): Promise<void> {
 }
 
 main().catch((e: unknown) => {
+  // R-E-92: 단원 검사 중 중단(EvalAbortError)과 클라이언트 생성 때 설정 오류(ClaudeConfigError)는 원인 한 줄만.
+  // 이미 보낸 동시 호출은 기다리지 않고 바로 끝낸다(R-E-90)
+  const reason = e instanceof EvalAbortError ? e.reason : evalAbortReason(e);
+  if (reason !== null) {
+    console.error(abortLine(reason));
+    process.exit(1);
+  }
   console.error(`\n오류: ${describeError(e)}`);
-  if (e instanceof ClaudeConfigError) console.error("설정 오류라 전체를 중단했습니다. ANTHROPIC_API_KEY, ANTHROPIC_MODEL을 확인하세요.");
   process.exit(1);
 });
