@@ -1,6 +1,6 @@
-# 명세: 테스트 세트 정확도 평가 (`scripts/eval-testsets.ts`, `scripts/eval/score.ts`)
+# 명세: 테스트 세트 정확도 평가 (`scripts/eval-testsets.ts`, `scripts/eval/score.ts`, `scripts/eval/run.ts`)
 
-- 상태: 승인됨 (2026-12-10, 4.7~4.10절 개정 포함)
+- 상태: 승인됨 (2026-12-10, 4.7~4.11절 개정 포함)
 - 관련: `docs/api-contract.md`의 "검사 흐름", `docs/specs/merge-results.md`(개념 정규화), `lib/checker/types.ts`의 `CheckLog`
 - 형식: EARS (Ubiquitous / When / While / If-Then / Where)
 
@@ -124,6 +124,53 @@ export function timeCheck(seconds: number, pageCount: number): TimeCheck;
 export function summarizeRuns(values: readonly (number | null)[]): RunStat | null;
 ```
 
+### 2.2 공개 인터페이스 (`scripts/eval/run.ts`)
+
+```ts
+import type { ClaudeClient } from "../../lib/checker/claudeClient";
+import type { CheckLog, CheckSectionInput } from "../../lib/checker/types";
+import type { SectionCheckResult } from "../../shared/types";
+
+/** 4.11절. 전체 중단 원인 */
+export type EvalAbortReason = "billing" | "auth" | "config";
+
+/** R-E-93: ClaudeUnavailableError → 그 reason, ClaudeConfigError → "config", 그 밖 → null */
+export function evalAbortReason(e: unknown): EvalAbortReason | null;
+
+/** R-E-90·92: 전체 중단. message는 reason만으로 만든 고정 문장 */
+export class EvalAbortError extends Error {
+  readonly reason: EvalAbortReason;
+  constructor(reason: EvalAbortReason);
+}
+
+export type CheckSectionFn = (
+  input: CheckSectionInput,
+  client: ClaudeClient,
+) => Promise<{ result: SectionCheckResult; log: CheckLog }>;
+
+export type SectionOutcome = {
+  sectionId: string;
+  result: SectionCheckResult;
+  /** 성공한 시도의 로그. 실패하면 null */
+  log: CheckLog | null;
+  attempts: number;
+  error: string | null;
+};
+
+/**
+ * 5.2절 6~7단계. 첫 단원 단독, 응답 뒤 나머지는 최대 2개씩 동시에. 결과는 입력 순서.
+ * 중단 원인 오류가 나면 EvalAbortError로 거부한다 (R-E-90). check 기본값은 checkSection
+ */
+export function runAllSections(
+  inputs: readonly CheckSectionInput[],
+  client: ClaudeClient,
+  check?: CheckSectionFn,
+): Promise<SectionOutcome[]>;
+
+/** 콘솔 한 줄: `✖ 전체 중단 (원인: <reason>)` (R-E-92) */
+export function abortLine(reason: EvalAbortReason): string;
+```
+
 ## 3. 용어
 
 - **텍스트 정규화**: `mergeResults`의 개념 정규화와 같다. ① `normalize("NFKC")` ② `toLowerCase()` ③ `/[\s\p{P}]/gu` 삭제(기호 `\p{S}`는 남김).
@@ -245,6 +292,18 @@ export function summarizeRuns(values: readonly (number | null)[]): RunStat | nul
 | R-E-83 | Where | `--runs` ≥ 2이면 세트별로 다음 지표의 최소·최대·평균을 출력한다: 찾은 수, 개념 맞음 수, 중요도 일치 수, 중요도 일치율, 틀린 지적 후보 수(합계, category별), 찾음 후보 수, 쪽 불일치 수, 중복 지적 수, 버려진 수, 실패 단원 수, 시간, 토큰 4종, 비용. 기준 초과는 "초과한 실행 수 / 실행 수"로 출력한다. |
 | R-E-84 | Where | 실행이 1번이면 요약을 출력하지 않는다. |
 
+### 4.11 API를 쓸 수 없을 때 중단
+
+크레딧 부족·인증 실패·키/모델 설정 오류는 다시 보내도 성공하지 않는다. 계속 돌리면 실패 단원만 있는 행이 `eval.md`에 남고 그 행이 지표를 왜곡한다(2026-12-10 평가에서 실제로 일어남).
+
+| ID | 유형 | 요구사항 |
+|---|---|---|
+| R-E-90 | If-Then | 단원 검사에서 `ClaudeUnavailableError`(`reason`: `billing`·`auth`) 또는 `ClaudeConfigError`가 나면 그 단원을 재시도하지 않고 전체 실행을 중단해야 한다. 같은 실행의 남은 단원, 남은 실행, 남은 세트 모두 새 호출을 시작하지 않는다. 이미 보낸 동시 호출은 기다리지 않고 바로 종료한다. |
+| R-E-91 | If-Then | 중단된 실행은 `docs/plans/eval.md`와 `uploads/eval/` 보고서에 남기지 않아야 한다. 그 세트의 `요약`·`변동` 행도 쓰지 않는다. 중단 전에 끝난 실행의 행은 그대로 둔다. |
+| R-E-92 | If-Then | 중단하면 콘솔(stderr)에 `✖ 전체 중단 (원인: <reason>)` 한 줄만 출력하고 종료 코드 1로 끝내야 한다. `<reason>`은 `billing`·`auth`·`config` 중 하나다. 오류 메시지, HTTP 상태, SDK 오류 내용, 그 단원의 "실패" 줄은 출력하지 않는다. 클라이언트를 만들 때(`createAnthropicClaudeClient`) 난 `ClaudeConfigError`도 같다. |
+| R-E-93 | Ubiquitous | `evalAbortReason(e)`는 `e`가 `ClaudeUnavailableError`이면 그 `reason`, `ClaudeConfigError`이면 `"config"`, 그 밖(`ClaudeRefusalError`, `ClaudeTimeoutError`, `CheckInputError`, 일반 `Error`, 오류가 아닌 값)이면 `null`을 돌려준다. |
+| R-E-94 | Ubiquitous | `EvalAbortError`의 `message`는 `reason`만으로 만든 고정 문장이다. 원래 오류의 메시지를 넣지 않는다. |
+
 ## 5. 실행 스크립트 (`scripts/eval-testsets.ts`)
 
 ### 5.1 명령
@@ -268,7 +327,7 @@ npm run eval -- [--set set1|set2|all] [--runs N]
 
 5. `checkId = "eval-YYYYMMDD-<set>-r<n>-<무작위 4자>"`.
 6. 단원마다 `checkSection(input, client)`를 호출한다. `input`은 `docs/api-contract.md` 4절의 `CheckRequest`와 같게 만든다(`lecture.pages`·`outline`은 추출 결과 객체 그대로, `note.paragraphs`는 그 단원 문단의 `{ id, text }`, `format: "docx"`). 첫 단원은 단독으로 보내고, 응답(성공·실패)을 받은 뒤 나머지를 최대 2개씩 동시에 보낸다.
-7. 재시도: `CheckInputError`, `ClaudeRefusalError`는 재시도하지 않고 그 단원을 실패로 둔다. `ClaudeConfigError`는 전체를 중단한다. 그 밖의 오류는 그 단원만 1번 재시도하고, 그래도 실패하면 `failedSectionResult`로 둔다.
+7. 재시도: `ClaudeUnavailableError`, `ClaudeConfigError`는 재시도하지 않고 전체를 중단한다(4.11절). `CheckInputError`, `ClaudeRefusalError`는 재시도하지 않고 그 단원을 실패로 둔다. 그 밖의 오류는 그 단원만 1번 재시도하고, 그래도 실패하면 `failedSectionResult`로 둔다.
 8. `mergeResults(checkId, outline, 결과들)` → `result.issues`를 채점한다(4절).
 
 ### 5.3 출력
@@ -316,6 +375,17 @@ npm run eval -- [--set set1|set2|all] [--runs N]
 - 처리 시간 기준(120초 이내·정각·초과, 쪽수와 무관)
 - 반복 실행 요약(최소·최대·평균·n, `null` 제외, 빈 입력·모두 `null` → `null`, 인자 불변)
 
+### 6.1 실행 흐름 테스트 (`tests/eval-run.test.ts`)
+
+가짜 `check` 함수를 `runAllSections`에 넣는다. 실제 API, 테스트 세트 파일, `eval.md`는 쓰지 않는다.
+- `evalAbortReason`: billing·auth·config, 그 밖 → `null` (R-E-93)
+- 첫 단원에서 `ClaudeUnavailableError(billing)` → 호출 1번, `EvalAbortError(billing)`로 거부 (R-E-90)
+- 단원 5개 중 3번째에서 `ClaudeUnavailableError(auth)` → 그 뒤 새 단원 호출이 시작되지 않음 (R-E-90)
+- `ClaudeConfigError` → 재시도 없이 `EvalAbortError(config)` (R-E-90)
+- `EvalAbortError.message`에 원래 오류 메시지가 없음, `abortLine`이 정해진 한 줄 (R-E-92·94)
+- 회귀: 일반 오류는 그 단원만 1번 재시도, `ClaudeRefusalError`·`CheckInputError`는 재시도 없이 그 단원 실패, 결과는 입력 순서
+- 스크립트의 R-E-91(기록 안 함)은 `runOnce`가 거부되면 기록 단계에 가지 않는 구조로 보장한다. 단위 테스트 대상이 아니다.
+
 ## 7. 변경 이력
 
 | 날짜 | 내용 |
@@ -324,3 +394,4 @@ npm run eval -- [--set set1|set2|all] [--runs N]
 | 2026-12-10 | 2.1절 공개 인터페이스 추가 (Red 단계 껍데기 `scripts/eval/score.ts`의 export를 옮겨 적음. 동작 규칙은 바뀌지 않음) |
 | 2026-12-10 | 지표 추가: 개념 맞음(4.7), category별 틀린 지적 후보(4.8), 처리 시간 기준 120초(4.9), 반복 실행 요약(4.10). R-E-31 불변식, 5.3절 출력·`eval.md` 열 추가, 승인 |
 | 2026-12-10 | 5.3절 `요약` 행 평균 규칙에 "비용은 소수 셋째 자리" 추가 (다른 비용 칸과 자릿수를 맞춤) |
+| 2026-12-10 | 4.11절 추가(R-E-90~94): 크레딧·인증(`ClaudeUnavailableError`)·설정(`ClaudeConfigError`) 오류면 재시도 없이 전체 중단, 그 실행과 그 세트의 요약·변동은 기록하지 않음, 콘솔은 원인 한 줄. 5.2절 7단계 수정. 단원 실행을 `scripts/eval/run.ts`로 옮겨 2.2절 인터페이스·6.1절 테스트 추가. 승인 |
