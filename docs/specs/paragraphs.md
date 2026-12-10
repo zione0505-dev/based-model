@@ -58,6 +58,8 @@ export function splitTextOutline(text: string): OutlinedParagraph[];
 | R-P-19 | Where | 글상자(`w:txbxContent`) 안에 `w:p`가 있으면 시스템은 그 문단에도 R-P-11에 따라 번호를 매겨야 한다. **확정 (2026-12-10, C와 합의)**: 글상자 안 문단도 번호를 매긴다. |
 | R-P-23 | Where | 이동 추적이 있으면 시스템은 `w:moveFrom` 안의 글자를 `text`에서 빼고 `w:moveTo` 안의 글자는 넣어야 한다. 변경 내용을 모두 적용한 상태의 텍스트와 같아진다. `w:p` 번호 매기기는 R-P-11·R-P-12를 그대로 따른다. 이동으로 글자가 모두 빠진 문단도 번호를 받고 `isEmpty`가 `true`가 된다. (R-P-20~22는 오류 요구사항이라 번호를 건너뛰어 R-P-23을 부여함) |
 
+> R-P-19 참고(lib/export 규칙): 글상자처럼 다른 `w:p` 안에 든 문단을 가리키는 메모는 그 문단을 감싼 가장 바깥 `w:p`에 단다(`outermostParagraph`). 표 셀 문단은 다른 `w:p` 안에 있지 않으므로 그 셀 문단에 그대로 단다. 어느 경우든 문단 ID와 번호는 바뀌지 않는다. (2026-12-10 추가 설명, 요구사항 문장은 그대로)
+
 ### 4.3 docx 오류
 
 | ID | 유형 | 요구사항 |
@@ -132,3 +134,4 @@ export function splitTextOutline(text: string): OutlinedParagraph[];
 |---|---|---|
 | 2026-12-10 | R-P-19(글상자 문단)를 [미정]에서 확정으로 바꿈. C와 합의해 글상자 안 문단도 R-P-11에 따라 번호를 매긴다. 요구사항 문장 자체는 그대로이고 [미정] 표시만 없앰. | A 강지원 |
 | 2026-12-10 | 4.5절(제목 수준, R-P-40~51) 추가. `OutlinedParagraph`·`splitDocxOutline`·`splitTextOutline`을 새로 export한다. 기존 요구사항 ID·문장, `Paragraph` 타입, 기존 함수 결과는 바꾸지 않음. R-P-10 아래에 적용 범위 설명만 덧붙임. 목차 나누기(`docs/specs/sections.md`)에서 쓴다. | A 강지원 |
+| 2026-12-10 | R-P-19 아래에 메모 위치 참고 한 줄 추가(`lib/export/annotate-docx.ts`의 `outermostParagraph` 규칙: 글상자 안 문단 → 가장 바깥 `w:p`, 표 셀 문단 → 그 셀 문단). 요구사항 문장·문단 번호 규칙은 그대로. | A 강지원 |
