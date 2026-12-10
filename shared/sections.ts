@@ -1,4 +1,5 @@
 // 정리본 목차 나누기. 명세: docs/specs/sections.md
+// isHeadingLine은 정리본 PDF 줄 나누기(shared/extractPages.ts R-E-48)도 쓴다.
 // 브라우저(app/check)가 목차마다 /api/check를 호출할 때 쓴다. 브라우저·Node 공용 순수 함수. (R-S-09)
 
 import type { OutlinedParagraph } from "./paragraphs";
@@ -15,8 +16,10 @@ export type SplitSectionsResult = {
 
 /** 머리말·하위 목차 앞부분을 따로 둘지 정하는 기준 (R-S-31, R-S-43) */
 const PREFACE_MIN = 200;
-/** 이보다 긴 목차는 한 단계 더 나눈다 (R-S-40) */
+/** 이보다 긴 목차는 한 단계 더 나눈다 (R-S-40). 제목이 없을 때 분량 나누기 기준도 같다 (R-S-26·35) */
 const LONG_SECTION = 8000;
+/** 분량 나누기 목표 글자 수 (R-S-35) */
+const LENGTH_SPLIT_TARGET = 6000;
 /** 번호 패턴 후보 첫 줄 최대 길이 (R-S-23 (a)) */
 const CANDIDATE_MAX = 40;
 const TITLE_MAX = 100;
@@ -87,11 +90,13 @@ function romanValue(s: string): number | null {
 type Family = { rank: number; re: RegExp; value: (m: RegExpExecArray) => number | null };
 
 // 구분 기호가 있는 군은 기호 바로 뒤가 숫자가 아니어야 한다 (공백은 없어도 됨)
+// 아라비아 숫자는 구분 기호로 두 군을 나눈다: 1.(중제목) 순위 2, 1)(소제목) 순위 4. 배열은 순위 순서 (R-S-23)
 const FAMILIES: Family[] = [
   { rank: 0, re: /^제\s*(\d+)\s*(장|편|부)(?=\s|$)/, value: (m) => Number(m[1]) },
   { rank: 1, re: /^([Ⅰ-Ⅻ]|[IVX]+)\s*[.)](?![0-9])/, value: (m) => romanValue(m[1]) },
-  { rank: 2, re: /^(\d{1,3})\s*[.)](?![0-9])/, value: (m) => Number(m[1]) },
+  { rank: 2, re: /^(\d{1,3})\s*\.(?![0-9])/, value: (m) => Number(m[1]) },
   { rank: 3, re: /^([가나다라마바사아자차카타파하])\s*[.)](?![0-9])/, value: (m) => HANGUL_ORDER.indexOf(m[1]) + 1 },
+  { rank: 4, re: /^(\d{1,3})\s*\)(?![0-9])/, value: (m) => Number(m[1]) },
 ];
 
 const SENTENCE_END = new Set([".", "?", "!", "。", "…"]);
@@ -120,6 +125,12 @@ function candidateOf(p: OutlinedParagraph, index: number): Candidate | null {
     return { index, rank: f.rank, n };
   }
   return null;
+}
+
+/** R-S-34: 한 줄이 번호 패턴 후보인지. splitSections와 같은 candidateOf를 쓴다 */
+export function isHeadingLine(line: string): boolean {
+  const p: OutlinedParagraph = { id: "", text: line, isEmpty: /^\s*$/.test(line), outlineLevel: null };
+  return candidateOf(p, 0) !== null;
 }
 
 /** R-S-33: c 문단의 첫 줄 뒤와 c·d 사이에 내용이 하나도 없으면 붙어 있음 */
@@ -288,6 +299,36 @@ function chooseHeadings(ps: readonly OutlinedParagraph[]): { mode: Mode; heading
   return { mode: { kind: "pattern", rank: found.rank }, headings: found.indices };
 }
 
+/** R-S-35·36·37: 제목이 없는 긴 정리본을 분량으로 나눈다. 문단은 쪼개지 않는다 */
+function splitByLength(ps: readonly OutlinedParagraph[], total: number): Draft[] {
+  const n = Math.min(Math.ceil(total / LENGTH_SPLIT_TARGET), MAX_SECTIONS);
+  const t = total / n;
+  const bounds: [number, number][] = [];
+  let start = 0;
+  let acc = 0;
+  for (let i = 0; i < ps.length; i++) {
+    acc += cpLength(ps[i].text);
+    if (acc >= t && bounds.length < n - 1 && i < ps.length - 1) {
+      bounds.push([start, i + 1]);
+      start = i + 1;
+      acc = 0;
+    }
+  }
+  bounds.push([start, ps.length]);
+
+  const m = bounds.length;
+  return bounds.map(([s, e], i) => {
+    const first = ps.slice(s, e).find((p) => !p.isEmpty);
+    let title: string;
+    if (m === 1) title = first ? headingTitle(first) : NO_TITLE; // R-S-37: m=1이면 R-S-26 제목
+    else {
+      const label = `부분 ${i + 1}/${m}`;
+      title = first ? capTitle(`${label} · ${headingTitle(first)}`) : label;
+    }
+    return draftOf(ps, s, e, -1, title);
+  });
+}
+
 /** R-S-50·51·52: 이웃한 두 목차 중 글자 수 합이 가장 작은 쌍부터 합친다 */
 function mergeToLimit(drafts: Draft[]): Draft[] {
   const out = drafts.slice();
@@ -332,9 +373,15 @@ export function splitSections(paragraphs: OutlinedParagraph[]): SplitSectionsRes
   let drafts: Draft[];
   const chosen = chooseHeadings(ps);
   if (!chosen) {
-    // R-S-26: 전체를 목차 하나로
-    const firstContent = ps.find((p) => !p.isEmpty);
-    drafts = [draftOf(ps, 0, ps.length, -1, firstContent ? headingTitle(firstContent) : NO_TITLE)];
+    const total = totalLength(ps);
+    if (total > LONG_SECTION) {
+      // R-S-35~38: 분량 나누기. 머리말·긴 목차 나누기·합치기는 적용하지 않는다
+      drafts = splitByLength(ps, total);
+    } else {
+      // R-S-26: 전체를 목차 하나로
+      const firstContent = ps.find((p) => !p.isEmpty);
+      drafts = [draftOf(ps, 0, ps.length, -1, firstContent ? headingTitle(firstContent) : NO_TITLE)];
+    }
   } else {
     const { mode, headings } = chosen;
     drafts = splitAt(ps, 0, ps.length, headings, (i) => headingTitle(ps[i]), PREFACE_TITLE); // 7절

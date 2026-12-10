@@ -4,6 +4,7 @@
 // 진입점: 브라우저는 ./extractPages.browser, Node는 ./extractPages.node
 
 import { splitDocxOutline, splitTextOutline, type OutlinedParagraph } from "./paragraphs";
+import { isHeadingLine } from "./sections";
 
 // ---------------------------------------------------------------------------
 // 상수와 타입 (2절)
@@ -189,6 +190,7 @@ export function notePagesToText(pages: readonly (readonly TextLine[])[]): string
   for (const lines of pages) {
     if (lines.length === 0) continue; // R-E-41
     const base = usualGap(lines);
+    const heading = lines.map((l) => isHeadingLine(l.text)); // R-E-48
     let s = lines[0].text;
     for (let i = 1; i < lines.length; i++) {
       const a = lines[i - 1];
@@ -196,7 +198,8 @@ export function notePagesToText(pages: readonly (readonly TextLine[])[]): string
       const dy = a.y - b.y;
       const wideGap = base !== null && dy > GAP_RATIO * base; // R-E-43
       const wentUp = dy < -LINE_Y_TOLERANCE * baseHeight(a.height, b.height); // R-E-44
-      s += (wideGap || wentUp ? "\n\n" : "\n") + b.text; // R-E-45
+      const aroundHeading = heading[i - 1] || heading[i]; // R-E-48: 제목 줄 앞뒤
+      s += (wideGap || wentUp || aroundHeading ? "\n\n" : "\n") + b.text; // R-E-45
     }
     blocks.push(s);
   }
