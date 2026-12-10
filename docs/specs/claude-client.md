@@ -2,7 +2,7 @@
 
 - 상태: 초안 (2026-12-10)
 - 담당: A 강지원
-- 관련: `docs/specs/check-claude.md`(`ClaudeClient` 인터페이스, `CheckLog`), `docs/plans/route.md`
+- 관련: `docs/specs/check-claude.md`(`ClaudeClient` 인터페이스, `CheckLog`), `docs/specs/check-route.md`(HTTP 매핑), `docs/plans/route.md`
 - 형식: EARS (Ubiquitous / When / While / If-Then / Where)
 
 ## 1. 목적
@@ -17,6 +17,7 @@
 - 키·모델 환경변수 읽기와 SDK 클라이언트 생성 옵션(타임아웃, 재시도)
 - 요청 조립(프롬프트 캐싱, 구조화 출력, effort, 거절 fallback)
 - 응답 해석(`stop_reason`, 텍스트, usage, 모델)
+- 다시 보내도 성공하지 않는 SDK 오류(크레딧 부족, 인증·권한 실패)를 `ClaudeUnavailableError`로 구분하기(5.5절)
 - 서버 전용 입구(`lib/checker/server.ts`)
 - 스모크 스크립트 `scripts/smoke-check.ts`
 
@@ -107,16 +108,29 @@ export function createAnthropicClaudeClient(options?: {
   structuredOutput?: boolean;      // 기본 STRUCTURED_OUTPUT_DEFAULT
 }): ClaudeClient;
 
+/** SDK가 던진 오류가 다시 보내도 성공하지 않는 경우면 ClaudeUnavailableError, 아니면 null. 순수 함수 (5.5절) */
+export function classifyUnavailable(err: unknown): ClaudeUnavailableError | null;
+/** e가 SDK의 APIError(연결 오류 등 하위 클래스 포함)인지 (R-CL-39) */
+export function isClaudeApiError(e: unknown): boolean;
+
 // lib/checker/errors.ts (추가)
 export class ClaudeConfigError extends Error { readonly code: "CLAUDE_CONFIG_INVALID" }
 export class ClaudeRefusalError extends Error { readonly code: "CLAUDE_REFUSED"; readonly category: string | null }
 export class ClaudeTruncatedError extends Error { readonly code: "CLAUDE_TRUNCATED" }
+export type ClaudeUnavailableReason = "billing" | "auth";
+/** 크레딧 부족, API 키 인증·권한 실패. 다시 보내도 성공하지 않는다 (5.5절) */
+export class ClaudeUnavailableError extends Error {
+  readonly code: "CLAUDE_UNAVAILABLE";
+  readonly reason: ClaudeUnavailableReason;
+  readonly status: number; // 원래 SDK 오류의 HTTP 상태 (400·401·402·403)
+  constructor(reason: ClaudeUnavailableReason, status: number);
+}
 // ClaudeTimeoutError(CLAUDE_TIMEOUT)는 checkSection이 낸다 (check-claude.md R-C1-29)
 
 // lib/checker/server.ts — route는 이 파일로만 가져온다
 import "server-only";
 export { checkSection } from "./checkSection";
-export { createAnthropicClaudeClient } from "./anthropicClient";
+export { createAnthropicClaudeClient, isClaudeApiError } from "./anthropicClient";
 ```
 
 `SdkMessage`는 SDK가 내보내는 beta 메시지 타입을 쓴다. 직접 같은 모양의 타입을 새로 정의하지 않는다.
@@ -169,8 +183,20 @@ export { createAnthropicClaudeClient } from "./anthropicClient";
 | R-CL-32 | Ubiquitous | 그 밖의 경우 `text`는 `content` 중 `type: "text"` 블록의 `text`를 순서대로 구분자 없이 이은 문자열이다. `thinking`, `fallback` 등 다른 블록은 무시한다. text 블록이 없으면 `""`이다(`checkSection`이 파싱 실패로 처리한다). |
 | R-CL-33 | Ubiquitous | `usage`는 응답 `usage`의 `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`를 각각 `inputTokens`, `outputTokens`, `cacheCreationInputTokens`, `cacheReadInputTokens`로 옮긴다. 값이 없거나 `null`이면 0이다. |
 | R-CL-34 | Ubiquitous | `model`은 응답의 `model` 값이다. fallback이 일어나면 실제로 응답한 모델이 들어간다. |
-| R-CL-35 | If-Then | SDK가 throw하면(재시도 후 최종 실패 포함) 시스템은 그 오류 객체를 감싸거나 바꾸지 않고 그대로 전달해야 한다. |
+| R-CL-35 | If-Then | SDK가 throw하면(재시도 후 최종 실패 포함) 시스템은 `classifyUnavailable(err)`로 먼저 분류해야 한다. 결과가 `ClaudeUnavailableError`이면 그것을 throw하고, `null`이면 원래 오류 객체를 감싸거나 바꾸지 않고 그대로 전달한다. |
 | R-CL-36 | Ubiquitous | 이 모듈이 만드는 오류 메시지에는 API 키, 강의록·정리본 텍스트, 모델 응답 원문을 넣지 않아야 한다. |
+
+### 5.5 다시 보내도 성공하지 않는 오류 (`classifyUnavailable`)
+
+크레딧이 부족하거나 키가 틀리면 같은 요청을 몇 번 보내도 실패한다. SDK는 이 오류들(400·401·402·403)을 스스로 재시도하지 않지만(R-CL-07), 위쪽(평가 스크립트, 브라우저)이 일반 오류로 보고 재시도하면 실패만 쌓인다. 그래서 SDK를 아는 이 모듈에서 따로 구분한다. route는 이 오류를 503 `service_unavailable`로 바꾼다(`check-route.md` R-RT-33).
+
+| ID | 유형 | 요구사항 |
+|---|---|---|
+| R-CL-37 | If-Then | `err`가 SDK의 `APIError`이고 다음 중 하나이면 `classifyUnavailable`은 `ClaudeUnavailableError`를 돌려주어야 한다. ① `status`가 401 또는 403 → `reason: "auth"` ② `status`가 402 → `reason: "billing"` ③ `type`(응답 `error.type`)이 `"billing_error"` → `reason: "billing"` ④ `status`가 400이고 `apiMessage`(없으면 `message`)에 `credit balance is too low`가 대소문자 구분 없이 들어 있음 → `reason: "billing"`. 위에서부터 먼저 맞는 것을 쓴다. `status` 필드는 원래 오류의 `status`다. 그 밖(다른 400, 404, 408, 409, 413, 429, 5xx, 529, 연결 오류, 사용자 abort, `APIError`가 아닌 값)은 `null`이다. |
+| R-CL-38 | Ubiquitous | `ClaudeUnavailableError`의 메시지는 `reason`과 `status`만으로 만든 고정 문장이어야 한다. SDK 오류의 메시지, 요청 ID, 응답 body를 넣지 않는다(R-CL-36). `name`은 `"ClaudeUnavailableError"`, `code`는 `"CLAUDE_UNAVAILABLE"`이다. |
+| R-CL-39 | Ubiquitous | `isClaudeApiError(e)`는 `e instanceof APIError`(SDK의 `APIError`와 `APIConnectionError` 등 하위 클래스)일 때만 참이다. `lib/checker/server.ts`는 `isClaudeApiError`를 내보낸다. route는 SDK를 직접 import하지 않고 이 함수로 그 밖의 SDK 오류를 구분한다(`check-route.md` R-RT-34). |
+
+- ④는 SDK 주석("메시지 문구로 판단하지 말 것")과 어긋난다. 그래도 2026-12-10 평가에서 실제로 받은 크레딧 부족 응답이 `400 invalid_request_error`와 이 문구였으므로 보조 조건으로 둔다.
 
 ## 6. 구조화 출력을 끄는 조건
 
@@ -219,8 +245,11 @@ export { createAnthropicClaudeClient } from "./anthropicClient";
 | R-CL-32 | thinking + text + text 블록 → 두 text를 이은 값. text 없음 → `""` |
 | R-CL-33 | usage 4개 매핑. cache 필드 `null`·없음 → 0 |
 | R-CL-34 | 응답 `model`이 요청 모델과 다름(fallback) → 응답 값 그대로 |
-| R-CL-35 | 가짜 SDK가 throw → 같은 오류 객체(`toBe`) 전달, `create` 1번 |
+| R-CL-35 | 가짜 SDK가 일반 `Error`, SDK 429·500·400(다른 메시지) 오류를 throw → 같은 오류 객체(`toBe`) 전달, `create` 1번. SDK 401을 throw → `ClaudeUnavailableError`, `create` 1번 |
 | R-CL-36 | 위 오류들의 메시지에 키·`cachedContext`·`userContent`·응답 텍스트 조각이 없음 |
+| R-CL-37 | `APIError.generate(status, body, undefined, new Headers())`로 만든 SDK 오류로 확인: 401 → `auth`, 403 → `auth`, 402 → `billing`, 400 + `error.type: "billing_error"` → `billing`, 400 + `invalid_request_error` + "Your credit balance is too low…" → `billing`(대문자로 바꾼 문구도 같음). 각각 `status`를 보존. 400 다른 메시지·404·408·429·500·529·`APIConnectionError`·`APIUserAbortError`·`new Error()`·문자열·`null` → `null` |
+| R-CL-38 | `ClaudeUnavailableError`의 `message`에 SDK 오류 메시지 표식(`SDK-MSG-…`)이 없음. `code === "CLAUDE_UNAVAILABLE"`, `name === "ClaudeUnavailableError"` |
+| R-CL-39 | SDK `APIError`·`RateLimitError`·`APIConnectionError` → 참. `new Error()`, `ClaudeRefusalError`, `null` → 거짓. `server.ts`가 `isClaudeApiError`를 내보냄(파일 내용 검사) |
 | R-CL-08 | `lib/checker/server.ts`의 첫 문장이 `import "server-only"` (파일 내용 검사) |
 
 R-CL-07(SDK 재시도 동작)은 SDK의 책임이라 단위 테스트하지 않고, R-CL-06의 옵션 값으로만 확인한다. 7절은 스모크 스크립트로 사람이 확인한다.
@@ -234,7 +263,8 @@ R-CL-07(SDK 재시도 동작)은 SDK의 책임이라 단위 테스트하지 않�
 - **최악의 경우 시간**: 목차 하나는 `SECTION_DEADLINE_MS`(240초)를 넘지 않는다(check-claude.md R-C1-27~29). 시도 1번은 최대 60초, SDK 재시도 1회, 파싱 재시도 1회가 이 예산 안에서 돈다. route의 `maxDuration`은 300초를 제안한다(`docs/plans/route.md`).
 - **`PARSE_RETRY_MIN_REMAINING_MS`(30초)**: 정상 호출 시간을 모르는 상태에서 정한 값이다. 스모크 스크립트와 테스트 세트의 실제 호출 시간을 보고 조정한다.
 - **`tsx --env-file`**: tsx가 Node의 `--env-file` 옵션을 그대로 넘기는지 구현할 때 확인한다. 안 되면 `node --env-file=.env.local --import tsx scripts/smoke-check.ts`로 바꾸고 R-CL-40을 고친다.
-- **route의 HTTP 매핑 제안**: `ClaudeConfigError` → 500, `ClaudeRefusalError` → 422, `ClaudeTruncatedError` → 502, `ClaudeTimeoutError` → 504, SDK `RateLimitError`(재시도 후) → 503. route 작업에서 확정한다.
+- **route의 HTTP 매핑**: `docs/specs/check-route.md` 6절로 옮겼다. `ClaudeConfigError`·`ClaudeUnavailableError` → 503 `service_unavailable`, 그 밖의 SDK 오류(재시도 후 남은 `RateLimitError` 포함) → 502 `claude_upstream_error`.
+- **평가 스크립트**: `ClaudeUnavailableError`가 나면 전체를 멈추게 하는 수정은 route 잠금 커밋 뒤 별도로 한다.
 
 ## 10. 변경 이력
 
@@ -243,3 +273,4 @@ R-CL-07(SDK 재시도 동작)은 SDK의 책임이라 단위 테스트하지 않�
 | 2026-12-10 | 초안. 기본 모델 `claude-sonnet-5-5`, 구조화 출력 켬(6절 조건으로 끔), fallback `"default"` 켬. | A 강지원 |
 | 2026-12-10 | 시간 값 변경: 시도 1번 타임아웃 90초 → 60초, SDK `maxRetries` 2 → 1. 값을 `lib/checker/limits.ts`로 옮김. `complete`가 `{ timeoutMs, signal }`을 받아 SDK 요청별 옵션으로 넘김(R-CL-19). 목차 예산 240초는 `checkSection`이 관리(check-claude.md R-C1-27~29). | A 강지원 |
 | 2026-12-10 | R-CL-31에 `stop_reason: "model_context_window_exceeded"`(SDK 1.18.0 타입에 있는 값)를 추가해 `ClaudeTruncatedError`로 묶음. 컨텍스트 창을 넘겨 응답이 잘린 경우도 같은 요청 재시도로 나아지지 않기 때문. 테스트 1개 추가. | A 강지원 |
+| 2026-12-10 | 5.5절 추가. 크레딧 부족(400 "credit balance is too low", 402, `billing_error`)과 인증·권한 실패(401, 403)를 `ClaudeUnavailableError`(`CLAUDE_UNAVAILABLE`, `reason`, `status`)로 바꿔 던짐(R-CL-37, 38). R-CL-35를 "분류한 뒤 해당 없으면 그대로 전달"로 수정. route가 SDK를 모르고도 SDK 오류를 구분하도록 `isClaudeApiError`를 `server.ts`로 내보냄(R-CL-39). 2026-12-10 평가에서 크레딧 부족 때 재시도가 반복되고 실패 단원만 남은 일 때문. 9절 route 매핑은 `check-route.md`로 옮김. | A 강지원 |

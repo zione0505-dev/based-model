@@ -3,13 +3,16 @@
 // 강의록·정리본은 실제 학습자료가 아닌 [예시] 문장을 쓴다.
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { APIConnectionError, APIError, APIUserAbortError } from "@anthropic-ai/sdk";
 import type { BetaMessage } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import { describe, expect, it, vi } from "vitest";
 import {
   buildMessageParams,
   buildSdkOptions,
+  classifyUnavailable,
   createAnthropicClaudeClient,
   DEFAULT_MODEL,
+  isClaudeApiError,
   parseMessage,
   readConfig,
   type ClientConfig,
@@ -20,6 +23,7 @@ import {
   ClaudeConfigError,
   ClaudeRefusalError,
   ClaudeTruncatedError,
+  ClaudeUnavailableError,
 } from "../lib/checker/errors";
 import { MAX_RETRIES, REQUEST_TIMEOUT_MS } from "../lib/checker/limits";
 import { OUTPUT_SCHEMA, PROMPT_VERSION } from "../lib/checker/prompt";
@@ -448,5 +452,124 @@ describe("5.4 응답 해석", () => {
         expect(msg).not.toContain(fragment);
       }
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5.5 다시 보내도 성공하지 않는 오류 (R-CL-35, 37~39)
+// ---------------------------------------------------------------------------
+
+const SDK_REQUEST_ID = "req_SDKREQID0001";
+
+/** 실제 SDK가 응답을 보고 만드는 것과 같은 방법으로 SDK 오류를 만든다 (네트워크 없음) */
+function sdkError(status: number, type: string, message: string): APIError {
+  return APIError.generate(
+    status,
+    { type: "error", error: { type, message } },
+    undefined,
+    new Headers({ "request-id": SDK_REQUEST_ID }),
+  );
+}
+
+const CREDIT_MSG =
+  "SDK-MSG-credit Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.";
+
+describe("5.5 다시 보내도 성공하지 않는 오류", () => {
+  it.each<[string, () => APIError, "billing" | "auth", number]>([
+    ["401 authentication_error", () => sdkError(401, "authentication_error", "SDK-MSG-401 invalid x-api-key"), "auth", 401],
+    ["403 permission_error", () => sdkError(403, "permission_error", "SDK-MSG-403 not allowed"), "auth", 403],
+    ["402", () => sdkError(402, "billing_error", "SDK-MSG-402 payment required"), "billing", 402],
+    ["400 billing_error", () => sdkError(400, "billing_error", "SDK-MSG-400 billing"), "billing", 400],
+    ["400 크레딧 부족 문구", () => sdkError(400, "invalid_request_error", CREDIT_MSG), "billing", 400],
+    ["400 크레딧 부족 문구(대문자)", () => sdkError(400, "invalid_request_error", CREDIT_MSG.toUpperCase()), "billing", 400],
+  ])("R-CL-37 %s → ClaudeUnavailableError", (_name, make, reason, status) => {
+    const out = classifyUnavailable(make());
+    expect(out).toBeInstanceOf(ClaudeUnavailableError);
+    expect(out?.reason).toBe(reason);
+    expect(out?.status).toBe(status);
+  });
+
+  it.each<[string, () => unknown]>([
+    ["400 다른 메시지", () => sdkError(400, "invalid_request_error", "SDK-MSG messages: field required")],
+    ["404", () => sdkError(404, "not_found_error", "SDK-MSG model not found")],
+    ["408", () => sdkError(408, "timeout_error", "SDK-MSG timeout")],
+    ["429", () => sdkError(429, "rate_limit_error", "SDK-MSG rate limited")],
+    ["500", () => sdkError(500, "api_error", "SDK-MSG internal")],
+    ["529", () => sdkError(529, "overloaded_error", "SDK-MSG overloaded")],
+    ["APIConnectionError", () => new APIConnectionError({ message: "SDK-MSG connection" })],
+    ["APIUserAbortError", () => new APIUserAbortError()],
+    ["new Error()", () => new Error("credit balance is too low")],
+    ["문자열", () => "credit balance is too low"],
+    ["null", () => null],
+  ])("R-CL-37 %s → null", (_name, make) => {
+    expect(classifyUnavailable(make())).toBeNull();
+  });
+
+  it("R-CL-35 SDK 401 → complete가 ClaudeUnavailableError를 throw하고 create는 1번", async () => {
+    const { sdk, create } = fakeSdk(sdkError(401, "authentication_error", "SDK-MSG-401"));
+    const client = createAnthropicClaudeClient({ env: ENV, sdk });
+    const err = await client.complete(REQ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ClaudeUnavailableError);
+    expect((err as ClaudeUnavailableError).reason).toBe("auth");
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("R-CL-35 SDK 400 크레딧 부족 → complete가 ClaudeUnavailableError(billing)를 throw", async () => {
+    const { sdk, create } = fakeSdk(sdkError(400, "invalid_request_error", CREDIT_MSG));
+    const client = createAnthropicClaudeClient({ env: ENV, sdk });
+    const err = await client.complete(REQ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ClaudeUnavailableError);
+    expect((err as ClaudeUnavailableError).reason).toBe("billing");
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[string, () => Error]>([
+    ["429", () => sdkError(429, "rate_limit_error", "SDK-MSG rate limited")],
+    ["500", () => sdkError(500, "api_error", "SDK-MSG internal")],
+    ["400 다른 메시지", () => sdkError(400, "invalid_request_error", "SDK-MSG bad")],
+  ])("R-CL-35 SDK %s → 같은 오류 객체를 그대로 전달, create 1번", async (_name, make) => {
+    const sdkErr = make();
+    const { sdk, create } = fakeSdk(sdkErr);
+    const client = createAnthropicClaudeClient({ env: ENV, sdk });
+    const err = await client.complete(REQ).catch((e: unknown) => e);
+    expect(err).toBe(sdkErr);
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("R-CL-38 ClaudeUnavailableError의 code·name, 메시지에 SDK 메시지·요청 ID가 없다", () => {
+    const direct = new ClaudeUnavailableError("billing", 402);
+    expect(direct.code).toBe("CLAUDE_UNAVAILABLE");
+    expect(direct.name).toBe("ClaudeUnavailableError");
+    expect(direct.reason).toBe("billing");
+    expect(direct.status).toBe(402);
+    expect(direct).toBeInstanceOf(Error);
+
+    for (const e of [
+      sdkError(401, "authentication_error", "SDK-MSG-401 " + FAKE_KEY),
+      sdkError(400, "invalid_request_error", CREDIT_MSG),
+    ]) {
+      const out = classifyUnavailable(e);
+      expect(out).toBeInstanceOf(ClaudeUnavailableError);
+      for (const fragment of ["SDK-MSG", SDK_REQUEST_ID, FAKE_KEY, "credit balance"]) {
+        expect(out?.message).not.toContain(fragment);
+      }
+    }
+  });
+
+  it.each<[string, () => unknown, boolean]>([
+    ["APIError", () => sdkError(400, "invalid_request_error", "SDK-MSG"), true],
+    ["RateLimitError", () => sdkError(429, "rate_limit_error", "SDK-MSG"), true],
+    ["APIConnectionError", () => new APIConnectionError({ message: "SDK-MSG" }), true],
+    ["new Error()", () => new Error("x"), false],
+    ["ClaudeRefusalError", () => new ClaudeRefusalError(null), false],
+    ["null", () => null, false],
+  ])("R-CL-39 isClaudeApiError(%s) → %s", (_name, make, expected) => {
+    expect(isClaudeApiError(make())).toBe(expected);
+  });
+
+  it("R-CL-39 lib/checker/server.ts가 isClaudeApiError를 anthropicClient에서 내보낸다", () => {
+    const path = fileURLToPath(new URL("../lib/checker/server.ts", import.meta.url));
+    const src = readFileSync(path, "utf8");
+    expect(src).toMatch(/export\s*\{[^}]*\bisClaudeApiError\b[^}]*\}\s*from\s*["']\.\/anthropicClient["']/);
   });
 });
