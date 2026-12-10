@@ -1,5 +1,5 @@
 // POST /api/check — 목차 하나 검사. 담당: A 강지원. 명세: docs/specs/check-route.md
-// 순서: requireUser → JSON 읽기 → verifyCheck(요청당 1번) → 형식 검사 → checkSection → 응답 (R-RT-01~08)
+// 순서: requireUser → JSON 읽기 → verifyCheck(요청당 1번) → 이미지 입력 스위치 → 형식 검사 → checkSection → 응답 (R-RT-01~12)
 // route 안에서는 재시도하지 않는다. 재시도는 브라우저가 상태 코드와 code로 정한다 (R-RT-10).
 // 로그·응답에는 강의록·정리본 텍스트, 파일 이름, 잡은 오류의 message를 넣지 않는다 (R-RT-32, R-RT-42).
 
@@ -24,6 +24,7 @@ export const maxDuration = 300;
 
 type CheckRouteErrorCode =
   | "invalid_request"
+  | "images_not_allowed"
   | "payload_too_large"
   | "claude_refused"
   | "claude_output_invalid"
@@ -46,7 +47,26 @@ const SERVICE_UNAVAILABLE: RouteError = {
   error: "검사 서비스를 지금 사용할 수 없습니다.",
 };
 
-/** 6절 표 4~13행. 위에서부터 먼저 맞는 행을 쓴다 (R-RT-30~36) */
+/** R-RT-11, 6절 4행 */
+const IMAGES_NOT_ALLOWED: RouteError = {
+  status: 400,
+  code: "images_not_allowed",
+  error: "이미지 입력은 사용할 수 없습니다.",
+};
+
+/** R-RT-12: 정확히 "true"일 때만 켜짐. 요청마다 읽는다. 엔진(lib/checker)은 이 변수를 읽지 않는다 */
+function isVisionEnabled(): boolean {
+  return process.env.CHECK_VISION_ENABLED === "true";
+}
+
+/** R-RT-11: lecture가 객체이고 lecture.images가 길이 1 이상의 배열. 형식·크기는 보지 않는다 */
+function hasImages(lecture: unknown): boolean {
+  if (typeof lecture !== "object" || lecture === null) return false;
+  const images = (lecture as { images?: unknown }).images;
+  return Array.isArray(images) && images.length > 0;
+}
+
+/** 6절 표 5~14행. 위에서부터 먼저 맞는 행을 쓴다 (R-RT-30~36) */
 function mapError(e: unknown): RouteError {
   if (e instanceof CheckInputError) return INVALID_REQUEST;
   // R-RT-36: 이미지 크기 한도 초과 (CheckInputError를 상속하지 않는다)
@@ -96,7 +116,7 @@ export async function POST(request: Request) {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
     return errorResponse(INVALID_REQUEST, {});
   }
-  const raw = body as { checkId?: unknown; section?: unknown; outline?: unknown };
+  const raw = body as { checkId?: unknown; section?: unknown; outline?: unknown; lecture?: unknown };
   const sectionId =
     typeof raw.section === "object" && raw.section !== null ? (raw.section as { id?: unknown }).id : undefined;
 
@@ -109,6 +129,9 @@ export async function POST(request: Request) {
 
   // verifyCheck를 통과했으므로 checkId(UUID)와 sectionId(s01 형식)는 로그에 남겨도 된다
   const ctx: LogContext = { checkId: check.check.id, sectionId: String(sectionId) };
+
+  // R-RT-11, 12: 이미지 입력이 꺼져 있으면 형식 검사·엔진 전에 거절한다. 로그에는 code만 (data 없음)
+  if (!isVisionEnabled() && hasImages(raw.lecture)) return errorResponse(IMAGES_NOT_ALLOWED, ctx);
 
   try {
     const input = parseCheckRequest(body); // R-RT-06
