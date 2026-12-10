@@ -1,12 +1,19 @@
 "use client";
 
-import type { CheckErrorKind, SectionInfo } from "@/lib/client/api";
+import {
+  SERVICE_UNAVAILABLE_MSG,
+  canRetryManually,
+  type CheckErrorKind,
+  type SectionInfo,
+} from "@/lib/client/api";
 
 export type SectionState =
   | { kind: "waiting" }
   | { kind: "running" }
   | { kind: "done" }
-  | { kind: "failed"; errorKind: CheckErrorKind };
+  | { kind: "failed"; errorKind: CheckErrorKind }
+  /** 서비스를 쓸 수 없어(503) 검사를 멈춰 결과를 받지 못한 단원 */
+  | { kind: "stopped" };
 
 interface CheckProgressProps {
   sections: SectionInfo[];
@@ -20,6 +27,13 @@ interface CheckProgressProps {
   authExpired?: boolean;
   /** 안내 아래 "지금 로그인하기" 버튼 */
   onLogin?: () => void;
+  /**
+   * 서비스를 쓸 수 없어(503) 검사를 모두 멈췄을 때 true.
+   * 다시 보내도 안 되므로 안내 한 줄만 보이고 다시 검사·결과 보기 버튼을 모두 숨긴다.
+   */
+  serviceDown?: boolean;
+  /** 503으로 멈춘 뒤 같은 검사로 중단·실패한 단원을 이어서 보낸다 */
+  onResume?: () => void;
 }
 
 // 사용자 탓이 아니라 지금 상황과 할 일을 알려 주는 투로 쓴다.
@@ -29,6 +43,10 @@ const ERROR_MSG: Record<CheckErrorKind, string> = {
   server: "서버에 문제가 생겨 이 단원을 검사하지 못했어요. 다시 검사해 주세요.",
   rateLimit: "지금 검사 요청이 많아요. 1분쯤 뒤에 다시 검사해 주세요.",
   unauthorized: "로그인이 끝나 다시 로그인해야 해요.",
+  dailyLimit: "오늘 검사 횟수를 다 썼어요. 자정(한국 시간)에 다시 열려요.",
+  tooManySections: "목차가 너무 많아요(최대 30개). 정리본을 나눠서 올려 주세요.",
+  tooLarge: "이 단원이 너무 길어서 검사할 수 없어요.",
+  unavailable: SERVICE_UNAVAILABLE_MSG,
   other: "이 단원을 검사하지 못했어요. 다시 검사해 주세요.",
 };
 
@@ -43,7 +61,11 @@ export default function CheckProgress({
   onSkipFailed,
   authExpired = false,
   onLogin,
+  serviceDown = false,
+  onResume,
 }: CheckProgressProps) {
+  // 로그인이 끝났거나 서비스를 쓸 수 없으면 검사를 멈춘 상태다.
+  const stopped = authExpired || serviceDown;
   const total = sections.length;
   let doneCount = 0;
   let failedCount = 0;
@@ -61,7 +83,7 @@ export default function CheckProgress({
   if (!allFinished) headline = `${finished}/${total} 단원 검사 중`;
   else if (failedCount === 0) headline = `${total}/${total} 단원 검사 완료`;
   else headline = `${total}개 중 ${failedCount}개 단원을 검사하지 못했어요`;
-  if (authExpired) headline = `${finished}/${total} 단원에서 검사를 멈췄어요`;
+  if (stopped) headline = `${finished}/${total} 단원에서 검사를 멈췄어요`;
 
   return (
     <div className="flex flex-col gap-section">
@@ -100,6 +122,22 @@ export default function CheckProgress({
             )}
           </div>
         )}
+        {serviceDown && !authExpired && (
+          <div className="flex flex-col gap-tight rounded-card border border-danger p-stack">
+            <p role="alert" className="break-keep text-small text-danger">
+              {SERVICE_UNAVAILABLE_MSG}
+            </p>
+            {/* 같은 checkId로 이어서 보내므로 검사 시작(/api/check/start)을 다시 부르지 않는다. */}
+            <p className="break-keep text-small text-muted">
+              잠시 후 다시 검사를 누르면 이어서 할 수 있어요 (오늘 횟수는 더 안 빠져요)
+            </p>
+            {onResume && (
+              <button type="button" onClick={onResume} className="btn-small self-start">
+                다시 검사
+              </button>
+            )}
+          </div>
+        )}
       </header>
 
       <ol className="flex flex-col rounded-card border border-line">
@@ -117,18 +155,20 @@ export default function CheckProgress({
                 </span>
                 <StatusLabel state={state} />
               </div>
-              {state.kind === "failed" && !authExpired && (
+              {state.kind === "failed" && !stopped && (
                 <div className="flex flex-col gap-tight sm:flex-row sm:items-center sm:justify-between sm:gap-item">
                   <p role="alert" className="break-keep text-small text-danger">
                     {ERROR_MSG[state.errorKind]}
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => onRetry(section.sectionId)}
-                    className="btn-small self-start sm:self-auto"
-                  >
-                    이 단원 다시 검사
-                  </button>
+                  {canRetryManually(state.errorKind) && (
+                    <button
+                      type="button"
+                      onClick={() => onRetry(section.sectionId)}
+                      className="btn-small self-start sm:self-auto"
+                    >
+                      이 단원 다시 검사
+                    </button>
+                  )}
                 </div>
               )}
             </li>
@@ -138,7 +178,7 @@ export default function CheckProgress({
 
       {!authExpired && (
         <div className="flex flex-col gap-item sm:flex-row">
-          {allFinished && failedCount > 0 && doneCount > 0 && (
+          {allFinished && failedCount > 0 && doneCount > 0 && !serviceDown && (
             <button type="button" onClick={onSkipFailed} className="btn-primary">
               실패한 단원 빼고 결과 보기
             </button>
@@ -158,6 +198,8 @@ function StatusLabel({ state }: { state: SectionState }) {
       return <span className="shrink-0 text-small text-subtle">대기</span>;
     case "running":
       return <span className="shrink-0 text-small text-muted">검사 중…</span>;
+    case "stopped":
+      return <span className="shrink-0 text-small text-subtle">중단</span>;
     case "done":
       return (
         <span className="shrink-0 text-small font-semibold text-ink">

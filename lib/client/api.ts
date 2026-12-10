@@ -4,6 +4,8 @@
 import type {
   CheckRequest,
   CheckResult,
+  CheckStartRequest,
+  CheckStartResponse,
   Issue,
   LecturePage,
   NoteFormat,
@@ -106,17 +108,43 @@ export interface CheckQuota {
 /** 검사 시작 전에 띄우는 제한 안내 */
 export type QuotaNoticeKind = "dailyLimit" | "tooManySections";
 
+const QUOTA_KEY = "based-model:quota";
+
 /**
  * 오늘 남은 검사 횟수.
- * 서버가 알려 주는 방법이 정해지기 전이라 실제 모드는 null(자리를 숨긴다).
- * mock은 주소의 ?quota=n (0~limit, 기본 3)을 쓴다.
+ * 서버는 검사 시작(/api/check/start) 응답으로만 알려 주므로, 마지막으로 받은 값을 이 탭에 기억해 둔다.
+ * 아직 시작한 적이 없거나 무제한 사용자면 null(자리를 숨긴다).
+ * mock은 처음에 주소의 ?quota=n (0~limit, 기본 3)을 쓰고, 검사를 시작할 때마다 1씩 줄인다.
  */
 export async function getCheckQuota(): Promise<CheckQuota | null> {
-  if (!USE_MOCK) return null;
-  const raw = new URLSearchParams(window.location.search).get("quota");
-  const n = raw === null ? 3 : Number(raw);
+  const saved = readStorage<CheckQuota & { mockSeed?: string | null }>(QUOTA_KEY);
+  const valid =
+    saved !== null && typeof saved.remaining === "number" && typeof saved.limit === "number";
+  if (!USE_MOCK) return valid ? { remaining: saved.remaining, limit: saved.limit } : null;
+  // mock: 같은 ?quota= 주소에서 줄여 둔 값이 있으면 그것을, 주소를 바꿨으면 새 값을 쓴다.
+  if (valid && saved.mockSeed === mockQuotaSeed()) {
+    return { remaining: saved.remaining, limit: saved.limit };
+  }
+  const n = Number(mockQuotaSeed() ?? "3");
   const remaining = Number.isInteger(n) ? Math.min(Math.max(n, 0), DAILY_CHECK_LIMIT) : 3;
   return { remaining, limit: DAILY_CHECK_LIMIT };
+}
+
+function mockQuotaSeed(): string | null {
+  return new URLSearchParams(window.location.search).get("quota");
+}
+
+/** 서버가 알려 준 남은 횟수를 기억한다. null(무제한)이면 지운다. */
+function rememberQuota(quota: CheckQuota | null): void {
+  if (quota) {
+    writeStorage(QUOTA_KEY, USE_MOCK ? { ...quota, mockSeed: mockQuotaSeed() } : quota);
+    return;
+  }
+  try {
+    sessionStorage.removeItem(QUOTA_KEY);
+  } catch {
+    // 저장소를 못 쓰는 환경이면 지울 것도 없다.
+  }
 }
 
 /**
@@ -149,6 +177,8 @@ export interface SectionInfo {
 export interface StartCheckResult {
   checkId: string;
   sections: SectionInfo[];
+  /** 이번 시작까지 반영한 오늘 남은 횟수. 무제한 사용자는 null */
+  quota: CheckQuota | null;
 }
 
 export type Rating = "correct" | "wrong";
@@ -160,14 +190,28 @@ export type CheckErrorKind =
   | "server" // 서버 500번대
   | "rateLimit" // 사용량 초과 429
   | "unauthorized" // 로그인이 끝남 401
+  | "dailyLimit" // 오늘 검사 횟수를 다 씀 429 daily_limit (검사 시작)
+  | "tooManySections" // 목차가 30개 넘음 400 too_many_sections (검사 시작)
+  | "tooLarge" // 단원이 너무 김 413 payload_too_large (그 단원만 실패)
+  | "unavailable" // 서비스를 쓸 수 없음 503 service_unavailable (모두 멈춤)
   | "other";
 
 export class CheckError extends Error {
   readonly kind: CheckErrorKind;
-  constructor(kind: CheckErrorKind, message: string) {
+  /** 서버가 준 code (소문자). 없으면 undefined */
+  readonly code?: string;
+  /** daily_limit일 때 다시 열리는 시각(ISO) */
+  readonly resetAt?: string;
+  constructor(
+    kind: CheckErrorKind,
+    message: string,
+    extra: { code?: string; resetAt?: string } = {},
+  ) {
     super(message);
     this.name = "CheckError";
     this.kind = kind;
+    this.code = extra.code;
+    this.resetAt = extra.resetAt;
   }
 }
 
@@ -180,6 +224,70 @@ export function errorKindOf(error: unknown): CheckErrorKind {
 export function isRetryable(kind: CheckErrorKind): boolean {
   return kind === "timeout" || kind === "network" || kind === "server";
 }
+
+/** "이 단원 다시 검사" 버튼을 보여 줄 오류인지. 다시 보내도 안 되는 오류는 숨긴다. */
+export function canRetryManually(kind: CheckErrorKind): boolean {
+  return kind !== "tooLarge" && kind !== "unavailable";
+}
+
+/** daily_limit의 resetAt을 한국 시간으로: "12월 11일 0시". 읽을 수 없으면 null */
+export function formatResetAt(iso: string | undefined): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const parts = new Intl.DateTimeFormat("ko-KR", {
+    timeZone: "Asia/Seoul",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "numeric",
+    hourCycle: "h23",
+  }).formatToParts(d);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  const minute = Number(get("minute"));
+  return `${get("month")}월 ${get("day")}일 ${Number(get("hour"))}시${minute ? ` ${minute}분` : ""}`;
+}
+
+/**
+ * 서버 오류 응답(상태 코드 + body)을 CheckError로. body의 code를 소문자로 바꿔 먼저 보고,
+ * 모르는 code면 상태 코드로 나눈다. 실제 요청과 mock 오류가 모두 여기를 지난다.
+ */
+function errorFromResponse(status: number, data: unknown): CheckError {
+  const body = data && typeof data === "object" ? (data as Record<string, unknown>) : {};
+  const code = typeof body.code === "string" ? body.code.toLowerCase() : undefined;
+  const resetAt = typeof body.resetAt === "string" ? body.resetAt : undefined;
+  const extra = { code, resetAt };
+  if (status === 401 || code === "unauthorized") {
+    return new CheckError("unauthorized", "로그인이 끝나 다시 로그인해야 해요.", extra);
+  }
+  if (code === "daily_limit") {
+    return new CheckError(
+      "dailyLimit",
+      "오늘 검사 횟수를 다 썼어요. 자정(한국 시간)에 다시 열려요.",
+      extra,
+    );
+  }
+  if (code === "too_many_sections") {
+    return new CheckError(
+      "tooManySections",
+      `목차가 너무 많아요(최대 ${MAX_SECTIONS}개). 정리본을 나눠서 올려 주세요.`,
+      extra,
+    );
+  }
+  if (code === "payload_too_large" || status === 413) {
+    return new CheckError("tooLarge", "이 단원이 너무 길어서 검사할 수 없어요.", extra);
+  }
+  // code 없는 503(배포 환경의 일시 오류 등)은 지금처럼 server로 두어 재시도한다.
+  if (code === "service_unavailable") {
+    return new CheckError("unavailable", SERVICE_UNAVAILABLE_MSG, extra);
+  }
+  const message =
+    typeof body.error === "string" ? body.error : `요청이 실패했어요 (${status})`;
+  return new CheckError(kindFromStatus(status), message, extra);
+}
+
+export const SERVICE_UNAVAILABLE_MSG =
+  "서비스를 잠시 쓸 수 없어요. 잠시 뒤 다시 시도해 주세요.";
 
 // ---------------------------------------------------------------------------
 // 단원 목록 (outline)
@@ -260,8 +368,8 @@ interface CheckSession {
   members: Map<string, NoteParagraph[]>;
   note: { fileName: string; format: NoteFormat; paragraphs: NoteParagraph[] };
   lecture: { fileName: string; pages: LecturePage[] };
-  /** docx 정리본 원본. Word 메모를 여기에 단다. PDF/TXT는 null (문단으로 새 docx를 만든다) */
-  docx: ArrayBuffer | null;
+  /** 업로드 때 받은 정리본 원본. Word 메모를 만들 때 넘긴다. 이 탭 메모리에만 있고 서버로 보내지 않는다. */
+  summaryFile: File;
 }
 
 /** 마지막 검사 하나만 기억한다. 새 검사를 시작하면 앞 것은 버린다. */
@@ -285,23 +393,52 @@ export async function startCheck(
   lectureName: string,
 ): Promise<StartCheckResult> {
   current = null;
-  const session = USE_MOCK
-    ? await mockStartSession(summaryFile, pages, lectureName)
-    : await realStartSession(summaryFile, pages, lectureName);
-  current = session;
-  return {
-    checkId: session.checkId,
-    sections: session.outline.map((s) => ({ sectionId: s.id, title: s.title })),
-  };
+  try {
+    const { session, quota } = USE_MOCK
+      ? await mockStartSession(summaryFile, pages, lectureName)
+      : await realStartSession(summaryFile, pages, lectureName);
+    current = session;
+    rememberQuota(quota);
+    return {
+      checkId: session.checkId,
+      sections: session.outline.map((s) => ({ sectionId: s.id, title: s.title })),
+      quota,
+    };
+  } catch (error) {
+    if (error instanceof CheckError && error.kind === "dailyLimit") {
+      const known = await getCheckQuota();
+      rememberQuota({ remaining: 0, limit: known?.limit ?? DAILY_CHECK_LIMIT });
+    }
+    throw error;
+  }
+}
+
+/** POST /api/check/start { sectionCount } → { checkId, remaining, limit } (담당 C) */
+async function requestCheckStart(
+  sectionCount: number,
+): Promise<{ checkId: string; quota: CheckQuota | null }> {
+  const body: CheckStartRequest = { sectionCount };
+  // 화면이 안내를 먼저 보여 주도록 401에서 바로 옮겨 가지 않는다.
+  const data = (await postJson("/api/check/start", body, { on401: "throw" })) as
+    | Partial<CheckStartResponse>
+    | null;
+  if (!data || typeof data.checkId !== "string" || data.checkId === "") {
+    throw new CheckError("server", "검사를 시작하지 못했어요. 잠시 뒤 다시 시도해 주세요.");
+  }
+  const quota =
+    typeof data.remaining === "number" && typeof data.limit === "number"
+      ? { remaining: data.remaining, limit: data.limit }
+      : null;
+  return { checkId: data.checkId, quota };
 }
 
 async function realStartSession(
   file: File,
   pages: ExtractedPage[],
   lectureName: string,
-): Promise<CheckSession> {
+): Promise<{ session: CheckSession; quota: CheckQuota | null }> {
   const format = noteFormatOf(file.name);
-  const { paragraphs, docx } = await readNote(file, format);
+  const paragraphs = await readNote(file, format);
   if (!paragraphs.some((p) => p.text.trim() !== "")) {
     throw new CheckError(
       "other",
@@ -313,26 +450,27 @@ async function realStartSession(
     paragraphs,
     file.name,
   );
+  // checkId는 서버가 발급한 값만 쓴다. 하루 횟수도 여기서 1 줄어든다.
+  const { checkId, quota } = await requestCheckStart(outline.length);
   return {
-    checkId: newCheckId(),
-    outline,
-    members,
-    note: { fileName: file.name, format, paragraphs },
-    lecture: { fileName: lectureName, pages: toLecturePages(pages) },
-    docx,
+    session: {
+      checkId,
+      outline,
+      members,
+      note: { fileName: file.name, format, paragraphs },
+      lecture: { fileName: lectureName, pages: toLecturePages(pages) },
+      summaryFile: file,
+    },
+    quota,
   };
 }
 
-/** 정리본 → 문단 (shared/ 공통 함수). docx는 원본 바이트도 돌려준다. */
-async function readNote(
-  file: File,
-  format: NoteFormat,
-): Promise<{ paragraphs: NoteParagraph[]; docx: ArrayBuffer | null }> {
+/** 정리본 → 문단 (shared/ 공통 함수). */
+async function readNote(file: File, format: NoteFormat): Promise<NoteParagraph[]> {
   try {
     if (format === "docx") {
-      const buf = await file.arrayBuffer();
-      const paragraphs = await splitDocxParagraphs(buf);
-      return { paragraphs: paragraphs.map(({ id, text }) => ({ id, text })), docx: buf };
+      const paragraphs = await splitDocxParagraphs(await file.arrayBuffer());
+      return paragraphs.map(({ id, text }) => ({ id, text }));
     }
     let text: string;
     if (format === "txt") {
@@ -348,10 +486,7 @@ async function readNote(
       // 쪽 경계는 빈 줄로 이어 문단 경계로 본다.
       text = result.pages.map((p) => p.text).join("\n\n");
     }
-    return {
-      paragraphs: splitTextParagraphs(text).map(({ id, text }) => ({ id, text })),
-      docx: null,
-    };
+    return splitTextParagraphs(text).map(({ id, text }) => ({ id, text }));
   } catch (error) {
     if (error instanceof CheckError) throw error;
     throw new CheckError(
@@ -376,15 +511,6 @@ function baseName(fileName: string): string {
   const dot = fileName.lastIndexOf(".");
   const name = dot > 0 ? fileName.slice(0, dot) : fileName;
   return name.trim() || "정리본";
-}
-
-/** c-20261210-3f9a1c2b */
-function newCheckId(): string {
-  const d = new Date();
-  const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
-  const bytes = crypto.getRandomValues(new Uint8Array(4));
-  const rand = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
-  return `c-${ymd}-${rand}`;
 }
 
 /** 단원 하나를 검사해 이슈 목록을 받는다. 전체 단원 목록(outline)은 여기서 붙인다. */
@@ -458,10 +584,19 @@ export async function saveCheck(
   await postJson("/api/save", body, { on401: "throw" });
 }
 
-/** 이 탭에 원본 정리본이 남아 있어 Word를 만들 수 있는지 (새로고침하면 사라진다) */
+/**
+ * 업로드 때 받은 원본 정리본. 이 탭 메모리에만 있어서 새로고침하면 사라진다(null).
+ * mock은 결과 화면 ?demo=1 등에서도 시험할 수 있게 가짜 파일을 돌려준다.
+ */
+export function getSummaryFile(checkId: string): File | null {
+  if (current && current.checkId === checkId) return current.summaryFile;
+  if (USE_MOCK) return new File([], "예시.docx", { type: DOCX_MIME });
+  return null;
+}
+
+/** 이 탭에 원본 정리본이 남아 있어 Word를 만들 수 있는지 */
 export function canExportWord(checkId: string): boolean {
-  if (USE_MOCK) return true;
-  return current !== null && current.checkId === checkId;
+  return getSummaryFile(checkId) !== null;
 }
 
 export interface WordExport {
@@ -472,39 +607,52 @@ export interface WordExport {
 }
 
 /**
- * 메모가 달린 Word 파일을 만든다(브라우저에서, C의 lib/export).
- * docx는 원본에 메모만 달고, PDF/TXT는 정리본 문단으로 새 docx를 만들어 메모를 단다.
+ * 메모가 달린 Word 파일을 브라우저에서 만든다. 서버(/api/export)는 부르지 않는다.
+ * acceptedIssueIds에 든 이슈만 메모로 단다(= "틀린 지적"으로 표시하지 않은 이슈 전부).
+ * 기존 정리본 문장은 고치지 않고 메모만 단다.
  */
-export async function exportWord(checkId: string, issues: Issue[]): Promise<WordExport> {
+export async function exportWord(
+  summaryFile: File,
+  issues: Issue[],
+  acceptedIssueIds: string[],
+): Promise<WordExport> {
+  const accepted = new Set(acceptedIssueIds);
+  const picked = issues.filter((i) => accepted.has(i.id));
+  const fileName = `${baseName(summaryFile.name)}_메모.docx`;
   if (USE_MOCK) {
     await delay(800);
-    return {
-      blob: base64ToBlob(MOCK_DOCX_BASE64, DOCX_MIME),
-      fileName: "예시_메모.docx",
-      notFoundCount: 0,
-    };
+    return { blob: base64ToBlob(MOCK_DOCX_BASE64, DOCX_MIME), fileName, notFoundCount: 0 };
   }
-  if (!canExportWord(checkId)) {
-    throw new CheckError(
-      "other",
-      "원본 정리본이 이 탭에 남아 있지 않아요. 파일을 다시 올려 검사하면 Word를 받을 수 있어요.",
-    );
-  }
-  const session = current!;
-  // jszip이 커서 누를 때만 불러온다.
-  const { annotateDocxWithReport, buildAnnotatedDocxWithReport } = await import("@/lib/export");
   try {
-    const { blob, report } = session.docx
-      ? await annotateDocxWithReport(session.docx, issues)
-      : await buildAnnotatedDocxWithReport(session.note.paragraphs, issues);
-    return {
-      blob,
-      fileName: `${baseName(session.note.fileName)}_메모.docx`,
-      notFoundCount: report.notFound.length,
-    };
-  } catch {
+    return { ...(await buildWordInBrowser(summaryFile, picked)), fileName };
+  } catch (error) {
+    if (error instanceof CheckError) throw error;
     throw new CheckError("other", "Word 파일을 만들지 못했어요. 잠시 뒤 다시 눌러 주세요.");
   }
+}
+
+/**
+ * C의 브라우저 Word 함수를 부르는 한 곳. 함수 이름·import가 docs/api-contract.md에 확정되면 여기만 바꾼다.
+ * 그때까지는 계약 문서에 있는 lib/export 함수를 쓴다 (jszip이 커서 누를 때만 불러온다).
+ * docx는 원본에 메모만 달고, PDF/TXT는 정리본 전체 문단으로 새 docx를 만들어 메모를 단다.
+ */
+async function buildWordInBrowser(
+  summaryFile: File,
+  issues: Issue[],
+): Promise<{ blob: Blob; notFoundCount: number }> {
+  const { annotateDocxWithReport, buildAnnotatedDocxWithReport } = await import("@/lib/export");
+  const format = noteFormatOf(summaryFile.name);
+  if (format === "docx") {
+    const { blob, report } = await annotateDocxWithReport(await summaryFile.arrayBuffer(), issues);
+    return { blob, notFoundCount: report.notFound.length };
+  }
+  // 검사할 때 나눈 문단을 그대로 쓴다(같은 파일이면). 없으면 같은 공통 함수로 다시 나눈다.
+  const paragraphs =
+    current && current.summaryFile === summaryFile
+      ? current.note.paragraphs
+      : await readNote(summaryFile, format);
+  const { blob, report } = await buildAnnotatedDocxWithReport(paragraphs, issues);
+  return { blob, notFoundCount: report.notFound.length };
 }
 
 /** 서비스 전반 피드백을 보낸다. */
@@ -554,19 +702,15 @@ async function postJson(
     // fetch는 연결 자체가 안 되면 TypeError를 던진다.
     throw new CheckError("network", "서버에 연결하지 못했어요.");
   }
-  if (res.status === 401) {
-    if (on401 === "redirect") goToLogin();
-    throw new CheckError("unauthorized", "로그인이 끝나 다시 로그인해야 해요.");
-  }
   const data: unknown = await res.json().catch(() => null);
-  if (!res.ok) {
-    const message =
-      data && typeof data === "object" && "error" in data
-        ? String((data as { error: unknown }).error)
-        : `요청이 실패했어요 (${res.status})`;
-    throw new CheckError(kindFromStatus(res.status), message);
-  }
+  if (!res.ok) throwApiError(errorFromResponse(res.status, data), on401);
   return data;
+}
+
+/** 오류를 던진다. 401이면 on401에 따라 먼저 로그인 화면으로 보낸다. */
+function throwApiError(error: CheckError, on401: "redirect" | "throw" = "redirect"): never {
+  if (error.kind === "unauthorized" && on401 === "redirect") goToLogin();
+  throw error;
 }
 
 function kindFromStatus(status: number): CheckErrorKind {
@@ -683,20 +827,80 @@ function buildMockSections(): { id: string; title: string; issues: Issue[] }[] {
   }));
 }
 
+// 주소의 ?error=… 로 서버 오류를 흉내 낸다. 실제와 같은 상태 코드·body를 errorFromResponse에 넣는다.
+//   daily_limit        검사 시작에서 429 (resetAt = 다음 한국 자정)
+//   too_many_sections  검사 시작에서 400
+//   unauthorized       첫 단원 검사에서 401
+//   payload_too_large  2번째 단원(&fail=n이면 n번째)에서 413. 그 단원만 실패
+//   service_unavailable 2번째 단원(&fail=n이면 n번째)에서 503. 모두 멈춤
+type MockErrorCode =
+  | "daily_limit"
+  | "too_many_sections"
+  | "unauthorized"
+  | "payload_too_large"
+  | "service_unavailable";
+
+const MOCK_ERROR_STATUS: Record<MockErrorCode, number> = {
+  daily_limit: 429,
+  too_many_sections: 400,
+  unauthorized: 401,
+  payload_too_large: 413,
+  service_unavailable: 503,
+};
+
+function mockErrorParam(): MockErrorCode | null {
+  const raw = new URLSearchParams(window.location.search).get("error")?.toLowerCase();
+  return raw && raw in MOCK_ERROR_STATUS ? (raw as MockErrorCode) : null;
+}
+
+function mockApiError(code: MockErrorCode): CheckError {
+  const body: Record<string, unknown> = { error: `(mock) ${code}`, code: code.toUpperCase() };
+  if (code === "daily_limit") {
+    body.remaining = 0;
+    body.resetAt = nextKstMidnightIso();
+  }
+  return errorFromResponse(MOCK_ERROR_STATUS[code], body);
+}
+
+/** 다음 한국 시간 자정을 UTC ISO로 (서버의 resetAt과 같은 모양) */
+function nextKstMidnightIso(): string {
+  const KST_MS = 9 * 60 * 60 * 1000;
+  const kstNow = new Date(Date.now() + KST_MS);
+  const nextMidnightKst = Date.UTC(
+    kstNow.getUTCFullYear(),
+    kstNow.getUTCMonth(),
+    kstNow.getUTCDate() + 1,
+  );
+  return new Date(nextMidnightKst - KST_MS).toISOString();
+}
+
 async function mockStartSession(
   file: File,
   pages: ExtractedPage[],
   lectureName: string,
-): Promise<CheckSession> {
+): Promise<{ session: CheckSession; quota: CheckQuota | null }> {
   await delay(500);
+  const error = mockErrorParam();
+  if (error === "daily_limit" || error === "too_many_sections") {
+    throwApiError(mockApiError(error), "throw");
+  }
+  const before = await getCheckQuota();
+  if (before && before.remaining <= 0) throwApiError(mockApiError("daily_limit"), "throw");
   const sections = buildMockSections();
   return {
-    checkId: `mock-${Date.now()}`,
-    outline: sections.map(({ id, title }) => ({ id, title })),
-    members: new Map(sections.map((s) => [s.id, []])),
-    note: { fileName: file.name, format: noteFormatOf(file.name), paragraphs: [] },
-    lecture: { fileName: lectureName, pages: toLecturePages(pages) },
-    docx: null,
+    session: {
+      checkId: `mock-${Date.now()}`,
+      outline: sections.map(({ id, title }) => ({ id, title })),
+      members: new Map(sections.map((s) => [s.id, []])),
+      note: { fileName: file.name, format: noteFormatOf(file.name), paragraphs: [] },
+      lecture: { fileName: lectureName, pages: toLecturePages(pages) },
+      summaryFile: file,
+    },
+    // ?quota=n을 붙였을 때만 줄인다(붙이지 않은 평소 mock 시험은 횟수에 막히지 않게 3에 둔다).
+    quota:
+      before && mockQuotaSeed() !== null
+        ? { remaining: before.remaining - 1, limit: before.limit }
+        : before,
   };
 }
 
@@ -706,12 +910,29 @@ async function mockCheckSection(session: CheckSession, sectionId: string): Promi
   const section = buildMockSections().find((s) => s.id === sectionId);
   if (index === -1 || !section) throw new CheckError("other", "없는 단원이에요.");
 
+  const params = new URLSearchParams(window.location.search);
+  const fail = params.get("fail");
+
+  const error = mockErrorParam();
+  if (error === "unauthorized" && index === 0) {
+    // 진행 화면이 안내를 먼저 보여 주므로 실제 checkSection처럼 바로 옮겨 가지 않는다.
+    throwApiError(mockApiError(error), "throw");
+  }
+  if (error === "payload_too_large" || error === "service_unavailable") {
+    const target = fail !== null ? Number(fail) : 2;
+    // 503은 검사 하나에 한 번만 낸다. "다시 검사"로 이어서 보낸 뒤에는 성공한다.
+    const onceKey = `${session.checkId}:service_unavailable`;
+    const fired = error === "service_unavailable" && mockFailCount.has(onceKey);
+    if (target === index + 1 && !fired) {
+      if (error === "service_unavailable") mockFailCount.set(onceKey, 1);
+      throwApiError(mockApiError(error), "throw");
+    }
+  }
+
   // 주소에 ?fail=2가 있으면 2번째 단원을 실패시킨다.
   //   &reason=timeout|network|500|429  오류 종류 (기본 500)
   //   &times=N                         N번 실패한 뒤 성공 (기본 1: 자동 재시도로 살아남는다)
   //   &always=1                        다시 검사해도 계속 실패
-  const params = new URLSearchParams(window.location.search);
-  const fail = params.get("fail");
   const key = `${session.checkId}:${sectionId}`;
   const times = params.get("always") === "1" ? Infinity : Number(params.get("times") ?? "1");
   const failedSoFar = mockFailCount.get(key) ?? 0;

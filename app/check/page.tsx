@@ -22,6 +22,8 @@ import {
   saveLecture,
   startCheck,
   CheckError,
+  SERVICE_UNAVAILABLE_MSG,
+  canRetryManually,
   type SavedLecture,
   type SectionInfo,
 } from "@/lib/client/api";
@@ -112,8 +114,10 @@ export default function CheckPage() {
   // 로그인이 끝나(401) 검사를 멈췄는지
   const [authExpired, setAuthExpired] = useState(false);
   const loginTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // 오늘 남은 검사 횟수 · 제한 안내 (지금은 mock에서만 보인다)
-  const { quota, notice: quotaNotice } = useCheckQuota();
+  // 서비스를 쓸 수 없어(503) 모든 전송·재시도를 멈췄는지
+  const [serviceDown, setServiceDown] = useState(false);
+  // 오늘 남은 검사 횟수 · 제한 안내 (검사 시작 응답·오류로 갱신)
+  const { quota, notice: quotaNotice, setQuota, setNotice } = useCheckQuota();
 
   useEffect(() => {
     return () => {
@@ -144,6 +148,26 @@ export default function CheckPage() {
     scheduleLogin();
   }
 
+  /**
+   * 503 service_unavailable: 다시 보내도 성공하지 않는다.
+   * 진행 중인 전송의 응답과 남은 단원 전송, 재시도를 모두 버리고 안내만 남긴다.
+   */
+  function handleServiceDown() {
+    runSeq.current++;
+    setServiceDown(true);
+    // 보내지 않은 단원(대기)과 응답을 버린 단원(검사 중)은 "중단"으로 바꾼다.
+    setStates((prev) =>
+      Object.fromEntries(
+        Object.entries(prev).map(([id, st]) => [
+          id,
+          st.kind === "waiting" || st.kind === "running"
+            ? ({ kind: "stopped" } as SectionState)
+            : st,
+        ]),
+      ),
+    );
+  }
+
   // 업로드 화면으로 다시 와도(뒤로 가기·새로고침) 이미 읽은 강의록 글자를 되살린다.
   useEffect(() => {
     const saved = loadLecture();
@@ -155,8 +179,14 @@ export default function CheckPage() {
     }
   }, []);
 
+  /** 정리본을 바꾸면 "목차가 너무 많아요" 안내는 앞 파일 이야기라 지운다. */
+  function clearSectionsNotice() {
+    if (quotaNotice?.kind === "tooManySections") setNotice(null);
+  }
+
   function handleSummary(file: File) {
     setStart({ kind: "idle" });
+    clearSectionsNotice();
     setSummaryName(file.name);
     if (!hasExt(file, SUMMARY_EXTS)) {
       setSummaryFile(null);
@@ -174,6 +204,7 @@ export default function CheckPage() {
 
   function clearSummary() {
     setStart({ kind: "idle" });
+    clearSectionsNotice();
     setSummaryFile(null);
     setSummaryName(null);
     setSummaryError(null);
@@ -240,6 +271,10 @@ export default function CheckPage() {
           handleAuthExpired();
           return;
         }
+        if (kind === "unavailable") {
+          handleServiceDown();
+          return;
+        }
         if (attempt < retries && isRetryable(kind)) continue;
         setStates((prev) => ({ ...prev, [sectionId]: { kind: "failed", errorKind: kind } }));
         return;
@@ -252,11 +287,16 @@ export default function CheckPage() {
     const [first, ...rest] = target.sections.map((s) => s.sectionId);
     if (first === undefined) return;
     await checkOne(target, first, seq, AUTO_RETRIES);
-    const queue = rest;
+    await runQueue(target, rest, seq, AUTO_RETRIES);
+  }
+
+  /** 남은 단원을 CONCURRENCY개씩 동시에 검사한다. 번호(seq)가 바뀌면 새로 보내지 않는다. */
+  async function runQueue(target: Run, sectionIds: string[], seq: number, retries: number) {
+    const queue = [...sectionIds];
     async function worker() {
       while (queue.length > 0 && seq === runSeq.current) {
         const sectionId = queue.shift()!;
-        await checkOne(target, sectionId, seq, AUTO_RETRIES);
+        await checkOne(target, sectionId, seq, retries);
       }
     }
     await Promise.all(Array.from({ length: CONCURRENCY }, worker));
@@ -280,6 +320,10 @@ export default function CheckPage() {
       const next: Run = { checkId: result.checkId, sections: result.sections };
       issuesRef.current = new Map();
       finishedRef.current = false;
+      setQuota(result.quota);
+      setNotice(null);
+      setAuthExpired(false);
+      setServiceDown(false);
       setStates(
         Object.fromEntries(
           result.sections.map((s) => [s.sectionId, { kind: "waiting" } as SectionState]),
@@ -295,6 +339,21 @@ export default function CheckPage() {
         scheduleLogin();
         return;
       }
+      if (error instanceof CheckError && error.kind === "dailyLimit") {
+        setStart({ kind: "idle" });
+        setQuota(quota ? { remaining: 0, limit: quota.limit } : null);
+        setNotice({ kind: "dailyLimit", resetAt: error.resetAt });
+        return;
+      }
+      if (error instanceof CheckError && error.kind === "tooManySections") {
+        setStart({ kind: "idle" });
+        setNotice({ kind: "tooManySections" });
+        return;
+      }
+      if (errorKindOf(error) === "unavailable") {
+        setStart({ kind: "error", message: SERVICE_UNAVAILABLE_MSG });
+        return;
+      }
       setStart({
         kind: "error",
         message: error instanceof CheckError ? error.message : MSG.other,
@@ -302,8 +361,36 @@ export default function CheckPage() {
     }
   }
 
+  /**
+   * 503으로 멈춘 뒤 "다시 검사": 같은 checkId로 중단·실패한 단원만 이어서 보낸다.
+   * 검사를 새로 시작하지 않으므로 오늘 횟수는 더 줄지 않는다.
+   * 다시 보내도 안 되는 단원(너무 긴 단원)은 그대로 둔다.
+   */
+  function handleResume() {
+    if (!run || authExpired || !serviceDown) return;
+    const targets = run.sections
+      .map((s) => s.sectionId)
+      .filter((id) => {
+        const st = states[id];
+        return (
+          st === undefined ||
+          st.kind === "stopped" ||
+          st.kind === "waiting" ||
+          (st.kind === "failed" && canRetryManually(st.errorKind))
+        );
+      });
+    const seq = ++runSeq.current;
+    setServiceDown(false);
+    setStates((prev) => ({
+      ...prev,
+      ...Object.fromEntries(targets.map((id) => [id, { kind: "waiting" } as SectionState])),
+    }));
+    // 단원마다 호출 횟수(재시도 포함 3번)가 정해져 있어 자동 재시도 없이 한 번씩만 보낸다.
+    void runQueue(run, targets, seq, 0);
+  }
+
   function handleRetry(sectionId: string) {
-    if (!run || authExpired) return;
+    if (!run || authExpired || serviceDown) return;
     // 사용자가 누른 다시 검사는 한 번만 보낸다. (자동 재시도는 처음 검사에서만)
     void checkOne(run, sectionId, runSeq.current, 0);
   }
@@ -313,6 +400,7 @@ export default function CheckPage() {
     setRun(null);
     setStates({});
     setStart({ kind: "idle" });
+    setServiceDown(false);
   }
 
   function finish(target: Run) {
@@ -348,6 +436,8 @@ export default function CheckPage() {
             onSkipFailed={() => finish(run)}
             authExpired={authExpired}
             onLogin={() => goToLogin()}
+            serviceDown={serviceDown}
+            onResume={handleResume}
           />
         </div>
       </main>
@@ -365,7 +455,7 @@ export default function CheckPage() {
   }
 
   const starting = start.kind === "starting";
-  const quotaUsedUp = quotaNotice === "dailyLimit";
+  const quotaUsedUp = quotaNotice?.kind === "dailyLimit";
   const canStart =
     summaryFile !== null && lecture.kind === "ready" && !starting && !quotaUsedUp;
 
@@ -415,7 +505,7 @@ export default function CheckPage() {
         </div>
 
         <div className="flex flex-col gap-item">
-          <QuotaNotice kind={quotaNotice} />
+          <QuotaNotice notice={quotaNotice} />
           <button
             type="button"
             onClick={handleStart}
