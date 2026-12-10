@@ -17,11 +17,21 @@ import { hasSupabaseEnv, loginRedirectPath, safeNextPath } from "@/lib/auth";
 import { createSupabaseBrowserClient } from "@/lib/auth/client";
 import mockResult from "@/shared/mock-result.json";
 import demoResult from "./demoResult.json";
-// A의 extractPages(lib/client/extractPages.ts)가 나오면 이 한 줄만 바꾼다. 화면은 아래 re-export를 쓴다.
-import { extractPages } from "./extractPages.mock";
+import type { ExtractPagesResult } from "./extractPages.mock";
 
-export { extractPages };
-export type { ExtractPagesResult } from "./extractPages.mock";
+export type { ExtractPagesResult };
+
+/**
+ * PDF에서 쪽별 글자를 뽑는다. PDF 라이브러리가 첫 화면·서버 번들에 들어가지 않도록 부를 때 동적 import한다.
+ * A의 추출 함수(계약: shared/extractPages.browser)가 main에 들어오면 이 import 한 곳만 바꾼다. 화면은 이 함수만 쓴다.
+ */
+export async function extractPages(
+  file: File,
+  onProgress?: (done: number, total: number) => void,
+): Promise<ExtractPagesResult> {
+  const { extractPages: extract } = await import("./extractPages.mock");
+  return extract(file, onProgress);
+}
 
 const USE_MOCK = process.env.NEXT_PUBLIC_USE_MOCK === "1";
 
@@ -79,9 +89,22 @@ export function loginHref(returnTo: string): string {
 
 let redirectingToLogin = false;
 
+// 뒤로 가기로 이 페이지가 캐시에서 되살아나면(bfcache) 다시 로그인 화면으로 보낼 수 있게 푼다.
+if (typeof window !== "undefined") {
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) redirectingToLogin = false;
+  });
+}
+
+/** 로그인 화면 주소인지. 이런 링크는 <Link> 대신 <a>로 전체 페이지를 새로 연다. */
+export function isLoginHref(href: string): boolean {
+  return href === "/login" || href.startsWith("/login?") || href.startsWith("/login/");
+}
+
 /**
  * 현재 주소(또는 returnTo)로 돌아오도록 로그인 화면으로 보낸다.
- * 여러 요청이 한꺼번에 401을 받아도 한 번만 옮겨 간다.
+ * router 이동은 이전 로그인 폼 상태(6자리 코드 단계)가 남으므로(cacheComponents) 늘 전체 페이지를 새로 연다.
+ * next에는 "/"로 시작하는 내부 경로만 들어간다(safeNextPath). 여러 요청이 한꺼번에 401을 받아도 한 번만 옮겨 간다.
  */
 export function goToLogin(returnTo?: string): void {
   if (redirectingToLogin) return;
@@ -194,6 +217,11 @@ export type CheckErrorKind =
   | "tooManySections" // 목차가 30개 넘음 400 too_many_sections (검사 시작)
   | "tooLarge" // 단원이 너무 김 413 payload_too_large (그 단원만 실패)
   | "unavailable" // 서비스를 쓸 수 없음 503 service_unavailable (모두 멈춤)
+  | "retryLimit" // 이 단원 호출 횟수(재시도 포함 3번)를 다 씀 429 section_retry_limit (그 단원만 검사 불가)
+  | "upstream" // 검사 서버와 잠시 통신 못 함 502 claude_upstream_error (그 단원만 실패, 다시 검사 가능)
+  | "refused" // 검사 엔진이 이 단원 검사를 거절함 422 claude_refused (그 단원만, 다시 검사 없음)
+  | "badRequest" // 요청 형식 문제 400 invalid_section 등 (그 단원만, 다시 보내도 같아서 다시 검사 없음)
+  | "checkGone" // 이 checkId를 더 쓸 수 없음 404 check_not_found · 409 check_expired · 400 invalid_check_id (처음부터 다시)
   | "other";
 
 export class CheckError extends Error {
@@ -222,13 +250,23 @@ export function errorKindOf(error: unknown): CheckErrorKind {
 
 /** 잠깐 뒤 다시 하면 될 수도 있는 오류인지 (자동 재시도 대상) */
 export function isRetryable(kind: CheckErrorKind): boolean {
-  return kind === "timeout" || kind === "network" || kind === "server";
+  return kind === "timeout" || kind === "network" || kind === "server" || kind === "upstream";
 }
 
 /** "이 단원 다시 검사" 버튼을 보여 줄 오류인지. 다시 보내도 안 되는 오류는 숨긴다. */
 export function canRetryManually(kind: CheckErrorKind): boolean {
-  return kind !== "tooLarge" && kind !== "unavailable";
+  return !NO_MANUAL_RETRY.has(kind);
 }
+
+/** 다시 보내도 결과가 같아 "다시 검사" 버튼을 숨기는 오류 */
+const NO_MANUAL_RETRY = new Set<CheckErrorKind>([
+  "tooLarge",
+  "unavailable",
+  "retryLimit",
+  "refused",
+  "badRequest",
+  "checkGone",
+]);
 
 /** daily_limit의 resetAt을 한국 시간으로: "12월 11일 0시". 읽을 수 없으면 null */
 export function formatResetAt(iso: string | undefined): string | null {
@@ -274,12 +312,34 @@ function errorFromResponse(status: number, data: unknown): CheckError {
       extra,
     );
   }
+  if (code === "section_retry_limit") {
+    return new CheckError(
+      "retryLimit",
+      "이 단원은 다시 검사할 수 있는 횟수를 다 썼어요. 나머지 단원 결과는 그대로 볼 수 있어요.",
+      extra,
+    );
+  }
+  if (code === "claude_upstream_error") {
+    return new CheckError("upstream", "잠시 문제가 생겼어요. 다시 검사해 주세요.", extra);
+  }
+  // 계약: 이 checkId로는 더 검사할 수 없다 → 검사를 처음부터 다시 시작(하루 횟수 1 차감)
+  if (code === "check_not_found" || code === "check_expired" || code === "invalid_check_id") {
+    return new CheckError("checkGone", CHECK_GONE_MSG, extra);
+  }
+  if (code === "claude_refused" || status === 422) {
+    return new CheckError("refused", "이 단원은 검사할 수 없었어요.", extra);
+  }
   if (code === "payload_too_large" || status === 413) {
     return new CheckError("tooLarge", "이 단원이 너무 길어서 검사할 수 없어요.", extra);
   }
   // code 없는 503(배포 환경의 일시 오류 등)은 지금처럼 server로 두어 재시도한다.
   if (code === "service_unavailable") {
     return new CheckError("unavailable", SERVICE_UNAVAILABLE_MSG, extra);
+  }
+  // 계약: 4xx(401 제외)는 재시도하지 않는다. 남은 400(invalid_section·section_out_of_range·outline_mismatch·
+  // invalid_request 등)은 요청을 만든 코드 문제라 다시 보내도 같다.
+  if (status === 400) {
+    return new CheckError("badRequest", "이 단원을 검사하지 못했어요.", extra);
   }
   const message =
     typeof body.error === "string" ? body.error : `요청이 실패했어요 (${status})`;
@@ -288,6 +348,9 @@ function errorFromResponse(status: number, data: unknown): CheckError {
 
 export const SERVICE_UNAVAILABLE_MSG =
   "서비스를 잠시 쓸 수 없어요. 잠시 뒤 다시 시도해 주세요.";
+
+export const CHECK_GONE_MSG =
+  "이 검사 정보를 더 쓸 수 없어요(만료됐거나 찾을 수 없어요). 처음부터 다시 검사해 주세요.";
 
 // ---------------------------------------------------------------------------
 // 단원 목록 (outline)
@@ -667,8 +730,11 @@ export async function sendFeedback(checkId: string | null, text: string): Promis
 
 /** 요청 하나를 기다리는 최대 시간 */
 const REQUEST_TIMEOUT_MS = 60_000;
-/** /api/check는 강의록 전체를 보내 Claude가 읽으므로 더 기다린다. */
-const CHECK_TIMEOUT_MS = 150_000;
+/**
+ * /api/check는 단원 하나에 서버에서 최대 240초(SECTION_DEADLINE_MS)까지 걸린다.
+ * 계약: 브라우저에서 240초보다 짧게 끊지 않는다 → 서버 maxDuration(300초)과 같게 둔다.
+ */
+const CHECK_TIMEOUT_MS = 300_000;
 
 interface PostOptions {
   /**
@@ -713,8 +779,8 @@ function throwApiError(error: CheckError, on401: "redirect" | "throw" = "redirec
   throw error;
 }
 
+/** code로 알 수 없는 오류만 상태 코드로 나눈다. 429는 code로만 구분하므로 여기서는 other. */
 function kindFromStatus(status: number): CheckErrorKind {
-  if (status === 429) return "rateLimit";
   if (status === 408 || status === 504) return "timeout";
   if (status >= 500) return "server";
   return "other";
@@ -832,8 +898,19 @@ function buildMockSections(): { id: string; title: string; issues: Issue[] }[] {
 //   too_many_sections  검사 시작에서 400
 //   unauthorized       첫 단원 검사에서 401
 //   payload_too_large  2번째 단원(&fail=n이면 n번째)에서 413. 그 단원만 실패
-//   service_unavailable 2번째 단원(&fail=n이면 n번째)에서 503. 모두 멈춤
+//   service_unavailable 2번째 단원(&fail=n이면 n번째)에서 503. 모두 멈춤.
+//                      검사 하나에 &times=N번(기본 1). 2 이상이면 "이어서 검사하기"의 첫 단원도 503 → 1분 대기
+//   section_retry_limit 2번째 단원(&fail=n)에서 429. 늘 실패, 그 단원만 검사 불가
+//   claude_upstream_error 2번째 단원(&fail=n)에서 502. 처음 2번(첫 검사 + 자동 재시도) 실패 → "다시 검사"는 성공
+//   claude_refused     2번째 단원(&fail=n)에서 422. 늘 실패, 그 단원만 "검사할 수 없었어요"
+//   check_expired      2번째 단원(&fail=n)에서 409. 모두 멈춤 → "처음부터 다시 검사"(새로고침 전까지 한 번만 남)
+//   check_not_found    2번째 단원(&fail=n)에서 404. check_expired와 같음
 type MockErrorCode =
+  | "claude_refused"
+  | "check_expired"
+  | "check_not_found"
+  | "section_retry_limit"
+  | "claude_upstream_error"
   | "daily_limit"
   | "too_many_sections"
   | "unauthorized"
@@ -846,6 +923,11 @@ const MOCK_ERROR_STATUS: Record<MockErrorCode, number> = {
   unauthorized: 401,
   payload_too_large: 413,
   service_unavailable: 503,
+  section_retry_limit: 429,
+  claude_upstream_error: 502,
+  claude_refused: 422,
+  check_expired: 409,
+  check_not_found: 404,
 };
 
 function mockErrorParam(): MockErrorCode | null {
@@ -918,13 +1000,22 @@ async function mockCheckSection(session: CheckSession, sectionId: string): Promi
     // 진행 화면이 안내를 먼저 보여 주므로 실제 checkSection처럼 바로 옮겨 가지 않는다.
     throwApiError(mockApiError(error), "throw");
   }
-  if (error === "payload_too_large" || error === "service_unavailable") {
-    const target = fail !== null ? Number(fail) : 2;
-    // 503은 검사 하나에 한 번만 낸다. "다시 검사"로 이어서 보낸 뒤에는 성공한다.
-    const onceKey = `${session.checkId}:service_unavailable`;
-    const fired = error === "service_unavailable" && mockFailCount.has(onceKey);
-    if (target === index + 1 && !fired) {
-      if (error === "service_unavailable") mockFailCount.set(onceKey, 1);
+  if (error && error !== "unauthorized" && (fail !== null ? Number(fail) : 2) === index + 1) {
+    // 404·409는 "처음부터 다시 검사"(새 checkId)가 성공하는지 보려고 탭에서 한 번만 낸다.
+    const once = error === "check_expired" || error === "check_not_found";
+    // 몇 번까지 실패할지: 413·422·429는 늘, 503은 검사 하나에 &times=N번(기본 1), 502는 2번, 404·409는 1번
+    const limit =
+      error === "service_unavailable"
+        ? Number(params.get("times") ?? "1")
+        : error === "claude_upstream_error"
+          ? 2
+          : once
+            ? 1
+            : Infinity;
+    const key = once ? `tab:${error}` : `${session.checkId}:${error}`;
+    const firedSoFar = mockFailCount.get(key) ?? 0;
+    if (firedSoFar < limit) {
+      mockFailCount.set(key, firedSoFar + 1);
       throwApiError(mockApiError(error), "throw");
     }
   }

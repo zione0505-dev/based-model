@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import Link from "next/link";
 import { LogoutButton } from "@/lib/auth/logout-button";
 import { getLoginAccount, isLoggedIn, loginHref, type LoginAccount } from "@/lib/client/api";
 
@@ -35,13 +34,14 @@ export default function LoginStatus() {
   // 확인하는 동안에도 같은 높이를 잡아 두어 아래 내용이 밀리지 않게 한다.
   return (
     <div className="flex min-h-control-sm min-w-0 items-center justify-end gap-item text-small">
+      {/* 로그인 화면은 <a>로 전체 페이지를 새로 연다. <Link>는 이전 로그인 폼 단계가 남는다. */}
       {status.kind === "guest" && (
-        <Link
+        <a
           href={loginHref("/")}
           className="flex min-h-control-sm items-center font-semibold text-ink underline-offset-4 hover:underline"
         >
           로그인
-        </Link>
+        </a>
       )}
       {status.kind === "user" && (
         <>

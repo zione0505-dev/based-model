@@ -17,7 +17,6 @@ import {
   isLoggedIn,
   isRetryable,
   loadLecture,
-  loginHref,
   saveCheckResult,
   saveLecture,
   startCheck,
@@ -38,6 +37,8 @@ const SUMMARY_MAX_BYTES = SUMMARY_MAX_MB * 1024 * 1024;
 const CONCURRENCY = 2;
 /** 시간 초과·네트워크·서버 오류일 때 자동으로 다시 시도하는 횟수 (계약: 1번까지만) */
 const AUTO_RETRIES = 1;
+/** 이어서 하기의 첫 단원도 503이면 이 시간 동안 버튼을 막는다. */
+const RESUME_COOLDOWN_MS = 60_000;
 /** 401 안내를 읽을 시간을 두고 로그인 화면으로 옮겨 간다. */
 const LOGIN_REDIRECT_DELAY_MS = 2500;
 
@@ -116,6 +117,11 @@ export default function CheckPage() {
   const loginTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 서비스를 쓸 수 없어(503) 모든 전송·재시도를 멈췄는지
   const [serviceDown, setServiceDown] = useState(false);
+  // "이어서 검사하기"의 첫 단원을 보내 확인하는 중인지, 언제까지 버튼을 막을지
+  const [resuming, setResuming] = useState(false);
+  const [resumeBlockedUntil, setResumeBlockedUntil] = useState<number | null>(null);
+  // 이 checkId를 더 쓸 수 없어(404·409) 모두 멈췄는지
+  const [checkGone, setCheckGone] = useState(false);
   // 오늘 남은 검사 횟수 · 제한 안내 (검사 시작 응답·오류로 갱신)
   const { quota, notice: quotaNotice, setQuota, setNotice } = useCheckQuota();
 
@@ -156,6 +162,28 @@ export default function CheckPage() {
     runSeq.current++;
     setServiceDown(true);
     // 보내지 않은 단원(대기)과 응답을 버린 단원(검사 중)은 "중단"으로 바꾼다.
+    setStates((prev) =>
+      Object.fromEntries(
+        Object.entries(prev).map(([id, st]) => [
+          id,
+          st.kind === "waiting" || st.kind === "running"
+            ? ({ kind: "stopped" } as SectionState)
+            : st,
+        ]),
+      ),
+    );
+  }
+
+  /**
+   * 404 check_not_found · 409 check_expired · 400 invalid_check_id: 이 checkId로는 어느 단원도 검사할 수 없다.
+   * 계약대로 검사를 처음부터 다시 시작해야 하므로, 남은 전송을 모두 멈추고 "처음부터 다시 검사"를 보여 준다.
+   * 다시 시작은 하루 횟수를 1 쓰므로 자동으로 하지 않는다.
+   */
+  function handleCheckGone() {
+    runSeq.current++;
+    setCheckGone(true);
+    setServiceDown(false);
+    setResuming(false);
     setStates((prev) =>
       Object.fromEntries(
         Object.entries(prev).map(([id, st]) => [
@@ -254,30 +282,49 @@ export default function CheckPage() {
     }
   }
 
-  /** 단원 하나를 검사한다. retries만큼 잠깐 뒤 다시 하면 될 오류는 조용히 다시 시도한다. */
-  async function checkOne(target: Run, sectionId: string, seq: number, retries: number) {
+  /**
+   * 단원 하나를 검사한다. retries만큼 잠깐 뒤 다시 하면 될 오류는 조용히 다시 시도한다.
+   * 어떻게 끝났는지 돌려준다 (stale = 그사이 검사가 멈추거나 바뀌어 결과를 버림).
+   */
+  async function checkOne(
+    target: Run,
+    sectionId: string,
+    seq: number,
+    retries: number,
+  ): Promise<
+    "done" | "failed" | "blocked" | "unavailable" | "unauthorized" | "checkGone" | "stale"
+  > {
     setStates((prev) => ({ ...prev, [sectionId]: { kind: "running" } }));
     for (let attempt = 0; ; attempt++) {
       try {
         const issues = await checkSection(target.checkId, sectionId);
-        if (seq !== runSeq.current) return;
+        if (seq !== runSeq.current) return "stale";
         issuesRef.current.set(sectionId, issues);
         setStates((prev) => ({ ...prev, [sectionId]: { kind: "done" } }));
-        return;
+        return "done";
       } catch (error) {
-        if (seq !== runSeq.current) return;
+        if (seq !== runSeq.current) return "stale";
         const kind = errorKindOf(error);
         if (kind === "unauthorized") {
           handleAuthExpired();
-          return;
+          return "unauthorized";
         }
         if (kind === "unavailable") {
           handleServiceDown();
-          return;
+          return "unavailable";
+        }
+        if (kind === "checkGone") {
+          handleCheckGone();
+          return "checkGone";
+        }
+        // 429 section_retry_limit: 이 단원은 더 보내지 않는다. 다른 단원은 계속 간다.
+        if (kind === "retryLimit") {
+          setStates((prev) => ({ ...prev, [sectionId]: { kind: "blocked" } }));
+          return "blocked";
         }
         if (attempt < retries && isRetryable(kind)) continue;
         setStates((prev) => ({ ...prev, [sectionId]: { kind: "failed", errorKind: kind } }));
-        return;
+        return "failed";
       }
     }
   }
@@ -307,7 +354,8 @@ export default function CheckPage() {
     setStart({ kind: "starting" });
     const seq = ++runSeq.current;
     if (!(await isLoggedIn())) {
-      if (seq === runSeq.current) router.push(loginHref("/check"));
+      // 전체 페이지로 연다(router 이동은 이전 로그인 폼 단계가 남는다).
+      if (seq === runSeq.current) goToLogin("/check");
       return;
     }
     try {
@@ -324,6 +372,9 @@ export default function CheckPage() {
       setNotice(null);
       setAuthExpired(false);
       setServiceDown(false);
+      setResuming(false);
+      setResumeBlockedUntil(null);
+      setCheckGone(false);
       setStates(
         Object.fromEntries(
           result.sections.map((s) => [s.sectionId, { kind: "waiting" } as SectionState]),
@@ -362,13 +413,16 @@ export default function CheckPage() {
   }
 
   /**
-   * 503으로 멈춘 뒤 "다시 검사": 같은 checkId로 중단·실패한 단원만 이어서 보낸다.
+   * 503으로 멈춘 뒤 "이어서 검사하기": 같은 checkId로 멈춘 단원부터 이어서 보낸다.
    * 검사를 새로 시작하지 않으므로 오늘 횟수는 더 줄지 않는다.
-   * 다시 보내도 안 되는 단원(너무 긴 단원)은 그대로 둔다.
+   * 먼저 1개만 보내 서비스가 돌아왔는지 보고, 503이 아니면 나머지를 원래대로(CONCURRENCY개씩) 보낸다.
+   * 그 1개도 503이면 다시 모두 멈추고 1분 동안 버튼을 막는다.
+   * 다시 보내도 안 되는 단원(너무 긴 단원·검사 불가)은 그대로 둔다.
    */
-  function handleResume() {
-    if (!run || authExpired || !serviceDown) return;
-    const targets = run.sections
+  async function handleResume() {
+    if (!run || authExpired || !serviceDown || resuming) return;
+    if (resumeBlockedUntil !== null && Date.now() < resumeBlockedUntil) return;
+    const [first, ...rest] = run.sections
       .map((s) => s.sectionId)
       .filter((id) => {
         const st = states[id];
@@ -379,18 +433,34 @@ export default function CheckPage() {
           (st.kind === "failed" && canRetryManually(st.errorKind))
         );
       });
+    if (first === undefined) {
+      setServiceDown(false);
+      return;
+    }
     const seq = ++runSeq.current;
+    setResuming(true);
+    // 단원마다 호출 횟수(재시도 포함 3번)가 정해져 있어 자동 재시도 없이 한 번씩만 보낸다.
+    const outcome = await checkOne(run, first, seq, 0);
+    if (outcome === "unavailable") {
+      // handleServiceDown이 이미 모두 멈췄다. 연달아 누르지 못하게 1분 막는다.
+      setResuming(false);
+      setResumeBlockedUntil(Date.now() + RESUME_COOLDOWN_MS);
+      return;
+    }
+    if (seq !== runSeq.current) return; // 401·파일 다시 고르기 등으로 그사이 멈춤
+    // 503이 아니면 서비스는 돌아왔다(그 단원만의 실패는 그 단원에 표시된다). 나머지를 이어서 보낸다.
+    setResuming(false);
+    setResumeBlockedUntil(null);
     setServiceDown(false);
     setStates((prev) => ({
       ...prev,
-      ...Object.fromEntries(targets.map((id) => [id, { kind: "waiting" } as SectionState])),
+      ...Object.fromEntries(rest.map((id) => [id, { kind: "waiting" } as SectionState])),
     }));
-    // 단원마다 호출 횟수(재시도 포함 3번)가 정해져 있어 자동 재시도 없이 한 번씩만 보낸다.
-    void runQueue(run, targets, seq, 0);
+    await runQueue(run, rest, seq, 0);
   }
 
   function handleRetry(sectionId: string) {
-    if (!run || authExpired || serviceDown) return;
+    if (!run || authExpired || serviceDown || checkGone) return;
     // 사용자가 누른 다시 검사는 한 번만 보낸다. (자동 재시도는 처음 검사에서만)
     void checkOne(run, sectionId, runSeq.current, 0);
   }
@@ -401,6 +471,15 @@ export default function CheckPage() {
     setStates({});
     setStart({ kind: "idle" });
     setServiceDown(false);
+    setResuming(false);
+    setResumeBlockedUntil(null);
+    setCheckGone(false);
+  }
+
+  /** 404·409 뒤 "처음부터 다시 검사": 올려 둔 두 파일로 /api/check/start부터 다시 한다. */
+  function handleRestart() {
+    handleBack();
+    void handleStart();
   }
 
   function finish(target: Run) {
@@ -417,11 +496,13 @@ export default function CheckPage() {
     router.push("/results");
   }
 
-  // 모든 단원이 ✓가 되면 결과를 합쳐 결과 화면으로 간다.
+  // 모든 단원이 ✓(또는 더 보낼 수 없는 "검사 불가")가 되면 결과를 합쳐 결과 화면으로 간다.
+  // 검사 불가 단원은 결과 화면의 "검사하지 못한 단원"에 나온다. 결과가 하나도 없으면 넘어가지 않는다.
   useEffect(() => {
     if (!run || run.sections.length === 0) return;
-    const allDone = run.sections.every((s) => states[s.sectionId]?.kind === "done");
-    if (allDone) finish(run);
+    const kinds = run.sections.map((s) => states[s.sectionId]?.kind);
+    const allSettled = kinds.every((k) => k === "done" || k === "blocked");
+    if (allSettled && kinds.includes("done")) finish(run);
   });
 
   if (run) {
@@ -437,7 +518,11 @@ export default function CheckPage() {
             authExpired={authExpired}
             onLogin={() => goToLogin()}
             serviceDown={serviceDown}
-            onResume={handleResume}
+            onResume={() => void handleResume()}
+            resuming={resuming}
+            resumeBlockedUntil={resumeBlockedUntil}
+            checkGone={checkGone}
+            onRestart={handleRestart}
           />
         </div>
       </main>
