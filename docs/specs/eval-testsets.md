@@ -1,0 +1,262 @@
+# 명세: 테스트 세트 정확도 평가 (`scripts/eval-testsets.ts`, `scripts/eval/score.ts`)
+
+- 상태: 승인됨 (2026-12-10)
+- 관련: `docs/api-contract.md`의 "검사 흐름", `docs/specs/merge-results.md`(개념 정규화), `lib/checker/types.ts`의 `CheckLog`
+- 형식: EARS (Ubiquitous / When / While / If-Then / Where)
+
+## 1. 목적
+
+`uploads/testsets/<set>`의 테스트 세트(정리본에서 개념 5개를 지운 `planted.docx` + 강의록 PDF)로 검사 엔진을 실제 서비스와 같은 흐름으로 돌린다. 그 결과를 정답표(`key.json`)와 대조해 탐지율, 중요도 일치, 틀린 지적 후보 등을 센다.
+
+- `scripts/eval/score.ts`: 채점(정답과 결과 대조), 실행 간 category 변동, 비용 계산. **순수 함수**만 둔다. 파일·네트워크를 쓰지 않으며 단위 테스트 대상이다.
+- `scripts/eval-testsets.ts`: 파일 읽기, 엔진 실행, 출력, 기록. 실제 API를 부르므로 단위 테스트하지 않는다.
+
+`lib/checker/`, `shared/`, UI, DB 코드는 바꾸지 않는다.
+
+## 2. 테스트 세트 파일
+
+| 파일 | 쓰는 곳 | Claude 프롬프트에 들어가는가 |
+|---|---|---|
+| `planted.docx` | `extractNoteParagraphs` | 들어감 (검사 대상) |
+| 강의록 PDF (`.pdf` 하나) | `extractLecturePages` | 들어감 |
+| `key.json` | 채점만 | **절대 안 들어감** |
+| `keywords.json` | 채점만 | **절대 안 들어감** |
+| `original.docx` | 쓰지 않음, 열지 않음 | 안 들어감 |
+| `README.md` | 쓰지 않음 | 안 들어감 |
+
+`key.json`
+```ts
+type AnswerKey = {
+  id: string;            // "k1" …
+  concept: string;
+  heading: string;
+  sourcePage: string;    // "p.20" 또는 "p.12–13"
+  category: Category;
+  // 그 밖의 필드(kind, removedLines, removedText …)는 읽지 않는다
+};
+type KeyFile = { set: string; note?: string; answers: AnswerKey[] };
+```
+
+`keywords.json`: `{ [answerId: string]: string[] }`. 족보 내용이라 스크립트 소스와 `docs/`에 넣지 않는다.
+
+### 2.1 공개 인터페이스 (`scripts/eval/score.ts`)
+
+```ts
+import type { ClaudeUsage } from "../../lib/checker/claudeClient";
+import type { Category, Issue } from "../../shared/types";
+
+export class EvalInputError extends Error {}            // R-E-01~03
+
+export type PageRange = { from: number; to: number };
+export type AnswerKey = { id: string; concept: string; heading: string; sourcePage: string; category: Category };
+export type KeyFile = { set: string; note?: string; answers: AnswerKey[] };
+export type Keywords = Record<string, string[]>;
+export type LectureInfo = { pageCount: number; unreadablePages: readonly number[] };
+
+/** R-E-10~13: matched=정답 일치, candidate=찾음 후보, pageMismatch=쪽 불일치, falsePositive=틀린 지적 후보 */
+export type IssueKind = "matched" | "candidate" | "pageMismatch" | "falsePositive";
+
+export type ClassifiedIssue = {
+  index: number;               // issues 배열 위치
+  issue: Issue;
+  kind: IssueKind;
+  answerId: string | null;     // falsePositive면 null
+};
+
+export type AnswerScore = {
+  id: string;
+  range: PageRange;
+  found: boolean;                          // R-E-20
+  categoryMatch: boolean;                  // R-E-21
+  matchedIndices: number[];                // "정답 일치(k)" 지적의 issues 위치, 오름차순
+  duplicates: number;                      // R-E-22
+  representativeCategory: Category | null; // R-E-23
+  unreadablePages: number[];               // R-E-24
+  pagesOutOfLecture: number[];             // R-E-25
+};
+
+export type RunTotals = {
+  answers: number;
+  found: number;
+  categoryMatched: number;
+  categoryAgreement: number | null;        // categoryMatched / found, found가 0이면 null
+  matched: number;
+  candidates: number;
+  pageMismatches: number;
+  falsePositives: number;
+  duplicates: number;
+};
+
+export type RunScore = { answers: AnswerScore[]; issues: ClassifiedIssue[]; totals: RunTotals };
+
+export type FlipStat = { compared: number; changed: number; rate: number | null };
+export type CategoryFlips = { answers: FlipStat; others: FlipStat; total: FlipStat };
+
+export type Price = { input: number; output: number; cacheWrite: number; cacheRead: number };
+export type CostEntry = { model: string; usage: ClaudeUsage };
+
+/** 달러 / 100만 토큰, 대략 (R-E-51) */
+export const PRICES: Readonly<Record<string, Price>>;
+
+export function normalizeText(s: string): string;                       // 3절
+export function parsePageRange(s: string): PageRange;                   // 3절, R-E-02
+export function validateEvalInput(key: KeyFile, keywords: Keywords): void; // R-E-01~03
+/** 4.2~4.4절. 먼저 validateEvalInput을 거친다 */
+export function scoreRun(key: KeyFile, keywords: Keywords, issues: readonly Issue[], lecture: LectureInfo): RunScore;
+/** 4.5절. 실행이 2번 미만이면 null (R-E-43) */
+export function categoryFlips(runs: readonly RunScore[]): CategoryFlips | null;
+export function sumUsage(usages: readonly ClaudeUsage[]): ClaudeUsage;  // R-E-50
+/** 4.6절. 항목이 없으면 0, 단가표에 없는 모델이 하나라도 있으면 null (R-E-52) */
+export function estimateCost(entries: readonly CostEntry[]): number | null;
+```
+
+## 3. 용어
+
+- **텍스트 정규화**: `mergeResults`의 개념 정규화와 같다. ① `normalize("NFKC")` ② `toLowerCase()` ③ `/[\s\p{P}]/gu` 삭제(기호 `\p{S}`는 남김).
+- **쪽 범위**: `sourcePage` 문자열에서 얻은 닫힌 구간 `[from, to]`. `"p.20"` → `[20, 20]`, `"p.12–13"` → `[12, 13]`. 구분자는 `–`(en dash), `-`, `—`, `~`를 모두 인정한다. 앞의 `p.`/`p`와 공백은 없어도 된다.
+- **쪽 맞음**(issue, 정답 k): `k.from ≤ issue.sourcePage ≤ k.to`. ±1쪽은 허용하지 않는다.
+- **키워드 맞음**(issue, 정답 k): k의 키워드 중 하나 이상의 정규화 결과가 `issue.concept`의 정규화 결과 **또는** `issue.suggestedText`의 정규화 결과(`null`이면 `""`)에 부분 문자열로 들어 있다. `reason`, `sourceQuote`는 보지 않는다.
+- **지적**: `mergeResults`로 합친 뒤의 `result.issues` 하나.
+
+## 4. 요구사항
+
+### 4.1 입력 검사
+
+| ID | 유형 | 요구사항 |
+|---|---|---|
+| R-E-01 | If-Then | `key.json`의 `answers`가 비었거나, 같은 `id`가 두 번 나오거나, `category`가 `essential`·`supplement`·`optional`이 아니면 `EvalInputError`를 던져야 한다. |
+| R-E-02 | If-Then | `sourcePage`에서 쪽 범위를 얻을 수 없거나 `from > to`이거나 `from < 1`이면 `EvalInputError`를 던져야 한다. |
+| R-E-03 | If-Then | `keywords.json`의 키 집합이 정답 `id` 집합과 다르거나, 어떤 정답의 키워드 배열이 비었거나, 정규화 결과가 `""`인 키워드가 있으면 `EvalInputError`를 던져야 한다. |
+| R-E-04 | Ubiquitous | 채점 함수는 인자를 바꾸지 않아야 한다. |
+
+### 4.2 지적 하나의 분류
+
+지적마다 아래 순서로 **처음 맞는 분류 하나**만 준다. 정답은 `key.json`의 `answers` 순서로 본다.
+
+| ID | 분류 | 조건 |
+|---|---|---|
+| R-E-10 | **정답 일치** (k) | 쪽 맞음과 키워드 맞음을 둘 다 만족하는 첫 정답 k |
+| R-E-11 | **찾음 후보(사람 확인)** (k) | R-E-10이 아니고, 쪽 맞음만 만족하는 첫 정답 k |
+| R-E-12 | **쪽 불일치** (k) | R-E-10·11이 아니고, 키워드 맞음만 만족하는 첫 정답 k |
+| R-E-13 | **틀린 지적 후보** | 어느 정답과도 쪽·키워드가 맞지 않음 |
+
+- R-E-14 (Ubiquitous): 찾음 후보와 쪽 불일치는 찾음에도, 틀린 지적 후보에도 세지 않는다. 사람이 확인하도록 목록으로만 보여 준다.
+- R-E-15 (Ubiquitous): 쪽 맞음이 키워드 맞음보다 앞선다. 예를 들어 k1 쪽 범위 안에 있고 k3 키워드만 맞는 지적은 "k1 찾음 후보"다. 한 세트 안의 정답 쪽 범위는 서로 겹치지 않는다고 가정하지만, 겹쳐도 위 순서로 하나만 고른다.
+
+### 4.3 정답별 판정
+
+| ID | 유형 | 요구사항 |
+|---|---|---|
+| R-E-20 | Ubiquitous | 정답 k는 "정답 일치(k)" 지적이 하나 이상이면 **찾음**이다. 지적이 몇 개든 1번만 센다. |
+| R-E-21 | Ubiquitous | 찾은 정답 k는 "정답 일치(k)" 지적 중 **하나라도** `category === k.category`이면 **중요도 일치**다. |
+| R-E-22 | Ubiquitous | 정답 k의 **중복 지적 수** = "정답 일치(k)" 지적 수 − 1(찾지 못하면 0). 세트 전체의 "같은 정답 중복 지적" 수는 그 합이다. 이 지적들은 틀린 지적 후보에 넣지 않는다. |
+| R-E-23 | Ubiquitous | 정답 k의 **대표 category** = "정답 일치(k)" 지적 중 `issues` 배열에서 가장 앞의 것의 category. 찾지 못하면 `null`이다(4.5절에서 씀). |
+| R-E-24 | Where | 강의록의 글자 못 읽는 쪽(`unreadablePages`)이 정답 k의 쪽 범위에 들어 있으면 k에 `unreadablePages: number[]`(범위 안의 것만, 오름차순)를 붙여 보고서에 표시한다. 판정에는 영향을 주지 않는다. |
+| R-E-25 | Where | 정답 k의 쪽 범위 중 강의록에 없는 쪽(`page > 강의록 쪽 수`)이 있으면 k에 `pagesOutOfLecture: number[]`를 붙여 경고로 표시한다. |
+
+### 4.4 실행 하나의 지표
+
+| 지표 | 정의 |
+|---|---|
+| 찾은 수 | 찾은 정답 수. "찾은 수 / 정답 수"로 표시 |
+| 중요도 일치 | 중요도가 일치한 정답 수 / 찾은 수. 찾은 수가 0이면 `null`("–"로 표시) |
+| 틀린 지적 후보 수 | R-E-13 지적 수 |
+| 찾음 후보 수 | R-E-11 지적 수 |
+| 쪽 불일치 수 | R-E-12 지적 수 |
+| 중복 지적 수 | R-E-22의 합 |
+
+- R-E-30: 분류별 지적 수의 합은 `issues.length`와 같아야 한다. 즉 정답 일치 + 찾음 후보 + 쪽 불일치 + 틀린 지적 후보 = 지적 수이고, 정답 일치 = 찾은 수 + 중복 지적 수다.
+
+### 4.5 실행 간 category 변동 (`--runs` ≥ 2)
+
+| ID | 유형 | 요구사항 |
+|---|---|---|
+| R-E-40 | Ubiquitous | **정답 단위**: 정답 k가 2번 이상의 실행에서 찾음이면 비교 대상이다. 그 실행들의 대표 category(R-E-23)가 모두 같지 않으면 "바뀜"이다. |
+| R-E-41 | Ubiquitous | **그 밖의 지적 단위**: 정답 일치가 아닌 지적(R-E-11·12·13)을 키 `(sourcePage, 정규화 concept)`로 묶는다. 정규화 concept가 `""`이면 묶지 않는다. 한 키가 2번 이상의 실행에 나오면 비교 대상이고, 실행마다의 category가 모두 같지 않으면 "바뀜"이다. 한 실행 안에서 같은 키가 둘 이상이면 배열에서 앞의 것을 쓴다. |
+| R-E-42 | Ubiquitous | 변동 비율 = 바뀐 수 / 비교 대상 수. 정답 단위, 그 밖의 지적 단위, 둘을 합친 전체를 따로 낸다. 비교 대상이 0이면 `null`이다. |
+| R-E-43 | Where | 실행이 1번이면 변동을 계산하지 않는다. |
+
+### 4.6 토큰과 비용
+
+| ID | 유형 | 요구사항 |
+|---|---|---|
+| R-E-50 | Ubiquitous | 토큰은 단원마다 `CheckLog.usage`의 4개 값(입력, 출력, 캐시 쓰기, 캐시 읽기)을 실행 단위로 더한다. 재시도한 단원은 실패한 시도의 usage도 알 수 있으면 더한다. 알 수 없으면 더하지 않고 보고서에 "재시도 n회(실패 시도 토큰 미포함)"로 적는다. |
+| R-E-51 | Ubiquitous | 단가(달러 / 100만 토큰, **대략**)는 아래 표를 쓴다. |
+| R-E-52 | Ubiquitous | 비용은 단원마다 `log.model`(없으면 `ANTHROPIC_MODEL`, 그것도 없으면 엔진 기본 모델)의 단가로 계산해 더한다. 단가표에 없는 모델이 하나라도 있으면 실행 비용은 `null`(빈칸)이다. |
+
+| 모델 | 입력 | 출력 | 캐시 쓰기 | 캐시 읽기 |
+|---|---|---|---|---|
+| `claude-sonnet-5-5` | 2 | 10 | 2.5 | 0.10 |
+| `claude-opus-5-5` | 4 | 20 | 5 | 0.20 |
+
+비용 = (입력×입력단가 + 출력×출력단가 + 캐시쓰기×캐시쓰기단가 + 캐시읽기×캐시읽기단가) / 1,000,000
+
+## 5. 실행 스크립트 (`scripts/eval-testsets.ts`)
+
+### 5.1 명령
+
+```
+npm run eval -- [--set set1|set2|all] [--runs N]
+```
+- `package.json`에 `"eval": "tsx --env-file=.env.local scripts/eval-testsets.ts"` 한 줄만 추가한다. 스크립트는 `.env.local`을 직접 열지 않는다.
+- `--set` 기본값은 `all`(= `uploads/testsets` 아래 `set1`, `set2`), `--runs` 기본값은 1이다. N은 1 이상의 정수다. 잘못된 값이면 사용법을 출력하고 종료 코드 2로 끝낸다.
+- 모델은 `ANTHROPIC_MODEL` 환경변수로 정한다(엔진의 `createAnthropicClaudeClient`가 읽음).
+
+### 5.2 흐름 (실제 서비스와 같게)
+
+세트마다 한 번:
+1. 세트 폴더에서 `.pdf`가 정확히 하나, `planted.docx`, `key.json`, `keywords.json`이 있는지 확인한다. 아니면 그 세트를 오류로 끝낸다.
+2. `extractLecturePages(강의록)`, `extractNoteParagraphs(planted.docx)`(`shared/extractPages.node`).
+3. `splitSections(문단)`. 단원이 0개이면 그 세트를 오류로 끝낸다.
+4. `key.json`·`keywords.json`을 읽고 검사한다(R-E-01~03). 이 값은 5단계 이후 채점에만 쓴다.
+
+실행(run)마다:
+
+5. `checkId = "eval-YYYYMMDD-<set>-r<n>-<무작위 4자>"`.
+6. 단원마다 `checkSection(input, client)`를 호출한다. `input`은 `docs/api-contract.md` 4절의 `CheckRequest`와 같게 만든다(`lecture.pages`·`outline`은 추출 결과 객체 그대로, `note.paragraphs`는 그 단원 문단의 `{ id, text }`, `format: "docx"`). 첫 단원은 단독으로 보내고, 응답(성공·실패)을 받은 뒤 나머지를 최대 2개씩 동시에 보낸다.
+7. 재시도: `CheckInputError`, `ClaudeRefusalError`는 재시도하지 않고 그 단원을 실패로 둔다. `ClaudeConfigError`는 전체를 중단한다. 그 밖의 오류는 그 단원만 1번 재시도하고, 그래도 실패하면 `failedSectionResult`로 둔다.
+8. `mergeResults(checkId, outline, 결과들)` → `result.issues`를 채점한다(4절).
+
+### 5.3 출력
+
+콘솔(세트·실행마다):
+- 찾은 수/정답 수와 정답별 상태(찾음/놓침, 중요도 일치, 글자 못 읽는 쪽 경고)
+- 찾음 후보, 쪽 불일치, 틀린 지적 후보 목록(concept, sourcePage, category). 틀린 지적 후보는 "사람 확인 필요"로만 표시하고 틀렸다고 단정하지 않는다.
+- 중복 지적 수
+- 근거 검증으로 버려진 수와 이유(`log.dropped` 합계, 이유별), 실패한 단원
+- 단원 수, 걸린 시간(검사 시작~합치기 끝, 초), 토큰 4종 합계, 대략 비용
+- `--runs` ≥ 2이면 세트별 category 변동 비율(4.5절)
+
+`docs/plans/eval.md` (커밋됨): **숫자만** 누적한다. 파일이 없으면 제목과 표 머리를 만들고, 있으면 표 끝에 행을 더한다. 개념 이름, 키워드, 인용문, 정리본·강의록 문장은 넣지 않는다.
+
+| 날짜 | 모델 | PROMPT_VERSION | 세트 | 실행 | 찾음 | 중요도 일치 | 틀린 후보 | 찾음 후보 | 쪽 불일치 | 중복 | 버려짐 | 실패 단원 | 단원 | 시간(s) | 입력 | 출력 | 캐시 쓰기 | 캐시 읽기 | 비용($, 대략) |
+
+- 세트 칸에는 `set1`·`set2`만 쓴다. `--runs` ≥ 2이면 같은 세트의 실행 행들 아래에 `변동` 행 하나를 더한다(정답 단위·그 밖·전체 비율).
+- 모델 칸에는 실제 응답 모델(`log.model`)을 쓰고, 여러 개면 `,`로 잇는다.
+
+`uploads/eval/` (gitignore 대상, 커밋 안 됨): 실행마다 자세한 보고서 `<YYYYMMDD-HHmmss>-<set>-r<n>.md`와 원자료 `….json`(합친 `CheckResult`, 단원별 `CheckLog`, 채점 결과)을 저장한다. 개념 이름이 들어가도 된다. `sourceQuote`는 넣지 않는다.
+
+### 5.4 하지 않는 것
+- `uploads/testsets/` 파일을 수정·복사하지 않는다. `original.docx`는 열지 않는다.
+- `key.json`·`keywords.json`의 내용을 `checkSection` 입력에 넣지 않는다.
+- 자동 commit/push를 하지 않는다.
+
+## 6. 단위 테스트 범위 (`tests/eval-score.test.ts`)
+
+가짜 정답·키워드·지적으로 4절 규칙을 확인한다. 실제 파일과 API는 쓰지 않는다.
+- 쪽 범위 해석(`p.20`, `p.12–13`, `-`/`~`/`—`, 잘못된 문자열)
+- 분류 4가지와 우선순위(R-E-10~15), `suggestedText` 일치, `null`, `reason`은 무시
+- 정규화(대소문자, 공백, 문장부호, `β(1→4)` ↔ `β1→4`)
+- 찾음 1번, 중요도 "하나라도" 일치, 중복 지적 수, 대표 category
+- 지표 합 불변식(R-E-30), 찾은 수 0일 때 중요도 일치 `null`
+- 글자 못 읽는 쪽·강의록에 없는 쪽 표시
+- 입력 오류(R-E-01~03)
+- category 변동(정답 단위, 그 밖 단위, 비교 대상 없음)
+- 비용(두 모델, 표에 없는 모델 → `null`)
+
+## 7. 변경 이력
+
+| 날짜 | 내용 |
+|---|---|
+| 2026-12-10 | 초안 작성, 승인 |
+| 2026-12-10 | 2.1절 공개 인터페이스 추가 (Red 단계 껍데기 `scripts/eval/score.ts`의 export를 옮겨 적음. 동작 규칙은 바뀌지 않음) |
