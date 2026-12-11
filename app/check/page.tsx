@@ -28,6 +28,7 @@ import {
   startCheck,
   CheckError,
   CHECK_NOT_FOUND_MSG,
+  NOT_CONFIGURED_MSG,
   SERVICE_UNAVAILABLE_MSG,
   canRetryManually,
   type SavedLecture,
@@ -132,6 +133,8 @@ export default function CheckPage() {
   // 이 checkId를 더 쓸 수 없어(404·409) 모두 멈췄는지
   /** 404·409로 이 checkId를 더 쓸 수 없을 때의 안내 문구 (null = 아님) */
   const [checkGone, setCheckGone] = useState<string | null>(null);
+  // 서버 설정 문제(500 auth_not_configured)로 모두 멈췄는지. 재시도·이어서 검사 없음.
+  const [notConfigured, setNotConfigured] = useState(false);
   // 오늘 남은 검사 횟수 · 제한 안내 (검사 시작 응답·오류로 갱신)
   const { quota, notice: quotaNotice, setQuota, setNotice } = useCheckQuota();
 
@@ -206,6 +209,27 @@ export default function CheckPage() {
     );
   }
 
+  /**
+   * 500 auth_not_configured: 서버 설정 문제라 어느 단원도 다시 보내도 같다(계약 #15, 재시도 없음).
+   * 남은 전송을 모두 멈추고 안내만 남긴다. 다시 검사·이어서 검사 버튼은 숨긴다.
+   */
+  function handleNotConfigured() {
+    runSeq.current++;
+    setNotConfigured(true);
+    setServiceDown(false);
+    setResuming(false);
+    setStates((prev) =>
+      Object.fromEntries(
+        Object.entries(prev).map(([id, st]) => [
+          id,
+          st.kind === "waiting" || st.kind === "running"
+            ? ({ kind: "stopped" } as SectionState)
+            : st,
+        ]),
+      ),
+    );
+  }
+
   // 업로드 화면으로 다시 와도(뒤로 가기·새로고침) 이미 읽은 강의록 글자를 되살린다.
   useEffect(() => {
     const saved = loadLecture();
@@ -240,6 +264,7 @@ export default function CheckPage() {
     setResuming(false);
     setResumeBlockedUntil(null);
     setCheckGone(null);
+    setNotConfigured(false);
     setSummaryFile(null);
     setSummaryName(null);
     setSummaryError(null);
@@ -368,7 +393,14 @@ export default function CheckPage() {
     seq: number,
     retries: number,
   ): Promise<
-    "done" | "failed" | "blocked" | "unavailable" | "unauthorized" | "checkGone" | "stale"
+    | "done"
+    | "failed"
+    | "blocked"
+    | "unavailable"
+    | "unauthorized"
+    | "checkGone"
+    | "notConfigured"
+    | "stale"
   > {
     setStates((prev) => ({ ...prev, [sectionId]: { kind: "running" } }));
     for (let attempt = 0; ; attempt++) {
@@ -389,6 +421,10 @@ export default function CheckPage() {
         if (kind === "unavailable") {
           handleServiceDown();
           return "unavailable";
+        }
+        if (kind === "notConfigured") {
+          handleNotConfigured();
+          return "notConfigured";
         }
         if (kind === "checkGone") {
           handleCheckGone(error instanceof Error ? error.message : CHECK_NOT_FOUND_MSG);
@@ -466,6 +502,7 @@ export default function CheckPage() {
       setResuming(false);
       setResumeBlockedUntil(null);
       setCheckGone(null);
+    setNotConfigured(false);
       setStates(
         Object.fromEntries(
           result.sections.map((s) => [s.sectionId, { kind: "waiting" } as SectionState]),
@@ -494,6 +531,10 @@ export default function CheckPage() {
       }
       if (errorKindOf(error) === "unavailable") {
         setStart({ kind: "error", message: SERVICE_UNAVAILABLE_MSG });
+        return;
+      }
+      if (errorKindOf(error) === "notConfigured") {
+        setStart({ kind: "error", message: NOT_CONFIGURED_MSG });
         return;
       }
       setStart({
@@ -554,7 +595,7 @@ export default function CheckPage() {
   }
 
   function handleRetry(sectionId: string) {
-    if (!run || authExpired || serviceDown || checkGone !== null) return;
+    if (!run || authExpired || serviceDown || checkGone !== null || notConfigured) return;
     // 사용자가 누른 다시 검사는 한 번만 보낸다. (자동 재시도는 처음 검사에서만)
     void checkOne(run, sectionId, runSeq.current, 0);
   }
@@ -568,6 +609,7 @@ export default function CheckPage() {
     setResuming(false);
     setResumeBlockedUntil(null);
     setCheckGone(null);
+    setNotConfigured(false);
   }
 
   function finish(target: Run) {
@@ -613,6 +655,7 @@ export default function CheckPage() {
               resuming={resuming}
               resumeBlockedUntil={resumeBlockedUntil}
               checkGone={checkGone}
+              notConfigured={notConfigured}
             />
           </div>
         </main>

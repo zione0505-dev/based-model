@@ -27,11 +27,13 @@ import {
   getResetMarker,
   getSummaryFile,
   CheckError,
+  errorKindOf,
   exportWord,
   isCheckSaved,
   loadCheckResult,
   loadDemoResult,
   loadRatings,
+  NOT_CONFIGURED_MSG,
   rateIssue,
   resetCheckSession,
   saveCheck,
@@ -171,8 +173,9 @@ export default function ResultsPage() {
  *   saved    저장함 (이미 저장한 검사·예시 결과 포함)
  *   failed   저장하지 못함 → 알림 띠 + "다시 저장하기"
  *   retrying "다시 저장하기"를 눌러 저장하는 중 (알림 띠는 남긴다)
+ *   notConfigured 서버 설정 문제(500 auth_not_configured) → 안내만, 다시 저장하기 없음
  */
-type SaveState = "saving" | "saved" | "failed" | "retrying";
+type SaveState = "saving" | "saved" | "failed" | "retrying" | "notConfigured";
 
 const NO_RATINGS: StoredRatings = { ratings: {}, sent: {} };
 
@@ -235,7 +238,7 @@ function ResultBody({ saved, demo }: { saved: SavedCheck; demo: boolean }) {
         setSaveState("saved");
         sendUnsentRatings();
       },
-      () => setSaveState("failed"),
+      (error) => setSaveState(errorKindOf(error) === "notConfigured" ? "notConfigured" : "failed"),
     );
   }
 
@@ -264,7 +267,9 @@ function ResultBody({ saved, demo }: { saved: SavedCheck; demo: boolean }) {
 
   /** 버튼에 로딩 표시: 고른 값을 아직 보내지 못했고, 보내는 중이거나 저장을 기다리는 중 */
   function rateSending(issueId: string): boolean {
-    if (demo || saveState === "failed" || rateErrors[issueId]) return false;
+    if (demo || saveState === "failed" || saveState === "notConfigured" || rateErrors[issueId]) {
+      return false;
+    }
     const value = stored.ratings[issueId];
     return value !== undefined && value !== stored.sent[issueId];
   }
@@ -286,6 +291,7 @@ function ResultBody({ saved, demo }: { saved: SavedCheck; demo: boolean }) {
 
   return (
     <>
+      {saveState === "notConfigured" && <AlertBanner title={NOT_CONFIGURED_MSG} />}
       {/* 저장 실패: 결과는 그대로 보여 주고 다시 저장할 수 있게 한다. */}
       {(saveState === "failed" || saveState === "retrying") && (
         <AlertBanner

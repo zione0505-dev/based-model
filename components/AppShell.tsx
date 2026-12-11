@@ -3,18 +3,20 @@
 // 화면 공용 틀 (design.md 5절 화면 구조). 랜딩 · /check · /results가 이 틀을 쓴다. /login(C 담당)은 쓰지 않는다.
 //   PC(≥1024px)   왼쪽에 붙은 딥그린 레일(접힘 64px). 마우스를 올리거나 키보드로 포커스하면 220px로 본문 위에 겹쳐 펼친다.
 //   태블릿·모바일 위쪽 헤더 바: 화면 폭과 같다. 왼쪽 메뉴 아이콘 3개(처음이 로고 역할)는 모자라면 그 영역만 가로 스와이프,
-//                 오른쪽 남은 횟수 칩 + 로그인은 늘 보인다.
+//                 오른쪽 남은 횟수 칩 + 아바타 + 로그아웃(sm 이상 아이콘+글자, 좁으면 아이콘만)은 늘 보인다.
+//   /check·/results 본문 위쪽 툴바: "← 처음으로" · "새 검사"(이전 검사 정보를 지우고 빈 업로드 화면을 새로 연다).
 // 서체 Pretendard를 여기서 불러와 이 틀 안에만 쓴다(app/layout.tsx·globals.css는 /login과 함께 쓰므로 건드리지 않는다).
 
 import "pretendard/dist/web/variable/pretendardvariable-dynamic-subset.css";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { usePathname } from "next/navigation";
 import Link from "next/link";
-import { FileSearch, House, ListChecks, type LucideIcon } from "lucide-react";
+import { ArrowLeft, FilePlus, FileSearch, House, ListChecks, type LucideIcon } from "lucide-react";
 import LoginStatus from "@/components/LoginStatus";
 import StartLink from "@/components/StartLink";
 import { RAIL_LABEL } from "@/components/rail";
 import { QuotaChip, useCheckQuota } from "@/components/QuotaNotice";
+import { resetCheckSession } from "@/lib/client/api";
 
 interface NavItem {
   href: "/" | "/check" | "/results";
@@ -69,15 +71,67 @@ export default function AppShell({ children }: { children: ReactNode }) {
       </header>
 
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* PC: 메인 위쪽 오른쪽에 남은 횟수 칩 */}
+        <PageToolbar pathname={pathname} quota={quota} />
+        {children}
+      </div>
+    </div>
+  );
+}
+
+/** 검사·결과 화면 위쪽 툴바를 보여 줄 화면 */
+function hasToolbar(pathname: string): boolean {
+  return isActive(pathname, "/check") || isActive(pathname, "/results");
+}
+
+/**
+ * "새 검사": 이전 검사 정보(결과·강의록 글자·평가·checkId)를 지우고 업로드 칸이 빈 /check를 새로 연다.
+ * router 이동은 보존된 이전 /check 화면(진행 상태)이 되살아나므로 전체 페이지로 연다.
+ * 검사 중이면 그 검사도 버린다(이미 쓴 오늘 횟수는 돌아오지 않는다).
+ */
+function startNewCheck() {
+  resetCheckSession();
+  // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- 보존된 이전 /check 화면 대신 새로 연다.
+  window.location.assign("/check");
+}
+
+/**
+ * 본문 위쪽 한 줄.
+ *   검사·결과 화면: 왼쪽 "← 처음으로" · "새 검사" (예전 app/check·app/results layout의 길)
+ *   PC: 오른쪽에 남은 횟수 칩 (태블릿·모바일은 헤더 바에 있다)
+ */
+function PageToolbar({
+  pathname,
+  quota,
+}: {
+  pathname: string;
+  quota: ReturnType<typeof useCheckQuota>["quota"];
+}) {
+  const links = hasToolbar(pathname);
+  if (!links && !quota) return null;
+  const linkClass =
+    "inline-flex min-h-control-lg items-center gap-tight rounded-md px-tight text-label text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring lg:min-h-control-sm";
+  return (
+    <div className={`px-page-x pt-tight lg:px-page-x-lg lg:pt-block ${links ? "" : "hidden lg:block"}`}>
+      <div className="mx-auto flex w-full max-w-page items-center justify-between gap-tight">
+        {links ? (
+          <nav aria-label="검사 바로 가기" className="-ml-tight flex flex-wrap items-center gap-hair">
+            <Link href="/" className={linkClass}>
+              <ArrowLeft aria-hidden="true" strokeWidth={2} className="size-icon-sm" />
+              처음으로
+            </Link>
+            <button type="button" onClick={startNewCheck} className={linkClass}>
+              <FilePlus aria-hidden="true" strokeWidth={2} className="size-icon-sm" />
+              새 검사
+            </button>
+          </nav>
+        ) : (
+          <span />
+        )}
         {quota && (
-          <div className="hidden justify-end px-page-x-lg pt-block lg:flex">
-            <div className="flex w-full max-w-page justify-end">
-              <QuotaChip quota={quota} />
-            </div>
+          <div className="hidden lg:block">
+            <QuotaChip quota={quota} />
           </div>
         )}
-        {children}
       </div>
     </div>
   );

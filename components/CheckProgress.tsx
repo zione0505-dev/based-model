@@ -14,6 +14,7 @@ import AlertBanner from "@/components/AlertBanner";
 import Spinner from "@/components/Spinner";
 import {
   CHECK_NOT_FOUND_MSG,
+  NOT_CONFIGURED_MSG,
   canRetryManually,
   type CheckErrorKind,
   type SectionInfo,
@@ -59,6 +60,11 @@ interface CheckProgressProps {
    * 보여 줄 안내 문구. null이면 멈추지 않은 상태. 안내와 "업로드 화면으로 돌아가기"(onBack)만 보인다. 재시도 없음.
    */
   checkGone?: string | null;
+  /**
+   * 서버 설정 문제(500 auth_not_configured)로 모두 멈췄을 때 true.
+   * 안내만 보이고 단원별 다시 검사·이어서 검사 버튼은 숨긴다. 재시도 없음.
+   */
+  notConfigured?: boolean;
 }
 
 // 무슨 일 + 어떻게 하면 되는지. 책임은 사용자가 아니라 서비스에게.
@@ -78,6 +84,7 @@ const ERROR_MSG: Record<CheckErrorKind, string> = {
   refused: "이 단원은 검사할 수 없었어요.",
   badRequest: "이 단원을 검사하지 못했어요.",
   checkGone: CHECK_NOT_FOUND_MSG,
+  notConfigured: NOT_CONFIGURED_MSG,
   other: "이 단원을 검사하지 못했어요. 이 단원을 다시 검사해 주세요.",
 };
 
@@ -98,10 +105,11 @@ export default function CheckProgress({
   resuming = false,
   resumeBlockedUntil = null,
   checkGone = null,
+  notConfigured = false,
 }: CheckProgressProps) {
   const gone = checkGone !== null;
-  // 로그인이 끝났거나, 서비스를 쓸 수 없거나, 검사 정보를 더 쓸 수 없으면 검사를 멈춘 상태다.
-  const stopped = authExpired || serviceDown || gone;
+  // 로그인이 끝났거나, 서비스를 쓸 수 없거나, 검사 정보를 더 쓸 수 없거나, 서버 설정 문제면 검사를 멈춘 상태다.
+  const stopped = authExpired || serviceDown || gone || notConfigured;
   const total = sections.length;
   let doneCount = 0;
   let failedCount = 0;
@@ -143,7 +151,8 @@ export default function CheckProgress({
             }
           />
         )}
-        {gone && !authExpired && (
+        {notConfigured && !authExpired && <AlertBanner title={NOT_CONFIGURED_MSG} />}
+        {gone && !authExpired && !notConfigured && (
           <AlertBanner
             title={checkGone}
             action={
@@ -155,7 +164,7 @@ export default function CheckProgress({
             올려 둔 정리본과 강의록은 그대로 있어요. 새로 검사하면 오늘 검사 횟수 1회가 쓰여요.
           </AlertBanner>
         )}
-        {serviceDown && !authExpired && !gone && (
+        {serviceDown && !authExpired && !gone && !notConfigured && (
           <ServiceDownNotice
             // 대기 시각이 바뀌면 새로 그려 남은 시간을 지금부터 센다.
             key={resumeBlockedUntil ?? 0}

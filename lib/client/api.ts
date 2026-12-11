@@ -14,7 +14,7 @@ import type {
 } from "@/shared/types";
 import type { OutlinedParagraph } from "@/shared/paragraphs";
 import { MAX_SECTIONS, splitSections } from "@/shared/sections";
-import { hasSupabaseEnv, loginRedirectPath, safeNextPath } from "@/lib/auth";
+import { hasSupabaseEnv, LOGIN_PATH, loginRedirectPath, safeNextPath } from "@/lib/auth";
 import { createSupabaseBrowserClient } from "@/lib/auth/client";
 import mockResult from "@/shared/mock-result.json";
 import demoResult from "./demoResult.json";
@@ -102,25 +102,64 @@ export async function isLoggedIn(): Promise<boolean> {
 }
 
 export interface LoginAccount {
-  /** 로그인한 이메일. mock에서 실제 세션이 없으면 null */
+  /** 로그인한 이메일. mock 가짜 사용자는 null */
   email: string | null;
-  /** 실제 Supabase 세션이 있어 로그아웃할 수 있는지 (mock의 가짜 로그인은 false) */
+  /** 화면에 보일 이름: 이메일 앞부분(minseo@… → minseo). mock 가짜 사용자는 "테스트 사용자" */
+  name: string;
+  /** 아바타 이니셜: 이메일 첫 글자(대문자). mock 가짜 사용자는 "T" */
+  initial: string;
+  /** 로그아웃 버튼을 보여 줄지 */
   canLogout: boolean;
+  /**
+   * mock 가짜 사용자인지. true면 로그아웃은 실제 signOut 없이 /login으로만 옮겨 간다(mockLogout).
+   * false면 lib/auth의 LogoutButton(signOut + 전체 새로고침으로 /login)을 쓴다.
+   */
+  mock: boolean;
+}
+
+/** mock 모드에서 실제 세션이 없을 때 보여 줄 가짜 사용자 */
+const MOCK_ACCOUNT: LoginAccount = {
+  email: null,
+  name: "테스트 사용자",
+  initial: "T",
+  canLogout: true,
+  mock: true,
+};
+
+function realAccount(email: string | null): LoginAccount {
+  const at = email ? email.indexOf("@") : -1;
+  const first = email?.trim()[0];
+  return {
+    email,
+    name: email ? (at > 0 ? email.slice(0, at) : email) : "로그인됨",
+    initial: first ? first.toUpperCase() : "나",
+    canLogout: true,
+    mock: false,
+  };
 }
 
 /**
  * 로그인한 사람의 표시용 정보. 로그인 여부 자체는 isLoggedIn()으로 확인하고,
- * 로그인했을 때 화면에 보여 줄 이메일을 여기서 받는다.
+ * 로그인했을 때 화면에 보여 줄 이름·이니셜과 로그아웃 방식을 여기서 받는다.
+ * 실제 Supabase 세션이 있으면 그 사용자. mock인데 세션이 없으면 가짜 사용자("테스트 사용자", T).
  */
 export async function getLoginAccount(): Promise<LoginAccount> {
-  if (!hasSupabaseEnv()) return { email: null, canLogout: false };
+  const noSession: LoginAccount = USE_MOCK
+    ? MOCK_ACCOUNT
+    : { email: null, name: "로그인됨", initial: "나", canLogout: false, mock: false };
+  if (!hasSupabaseEnv()) return noSession;
   try {
     const { data } = await createSupabaseBrowserClient().auth.getSession();
     const user = data.session?.user;
-    return user ? { email: user.email ?? null, canLogout: true } : { email: null, canLogout: false };
+    return user ? realAccount(user.email ?? null) : noSession;
   } catch {
-    return { email: null, canLogout: false };
+    return noSession;
   }
+}
+
+/** mock 가짜 사용자의 로그아웃: 실제 로그아웃 없이 /login을 전체 페이지로 연다(실제와 같은 이동). */
+export function mockLogout(): void {
+  window.location.assign(LOGIN_PATH);
 }
 
 /** "검사 시작"이 보낼 주소. 로그인했으면 /check, 아니면 로그인 화면(돌아올 곳 /check). */
@@ -273,6 +312,7 @@ export type CheckErrorKind =
   | "refused" // 검사 엔진이 이 단원 검사를 거절함 422 claude_refused (그 단원만, 다시 검사 없음)
   | "badRequest" // 요청 형식 문제 400 invalid_section 등 (그 단원만, 다시 보내도 같아서 다시 검사 없음)
   | "checkGone" // 이 checkId를 더 쓸 수 없음 404 check_not_found · 409 check_expired · 400 invalid_check_id (처음부터 다시)
+  | "notConfigured" // 서버 설정 문제 500 auth_not_configured (재시도 없음, 모두 멈춤)
   | "other";
 
 export class CheckError extends Error {
@@ -311,6 +351,7 @@ export function canRetryManually(kind: CheckErrorKind): boolean {
 
 /** 다시 보내도 결과가 같아 "다시 검사" 버튼을 숨기는 오류 */
 const NO_MANUAL_RETRY = new Set<CheckErrorKind>([
+  "notConfigured",
   "tooLarge",
   "unavailable",
   "retryLimit",
@@ -346,6 +387,10 @@ function errorFromResponse(status: number, data: unknown): CheckError {
   const code = typeof body.code === "string" ? body.code.toLowerCase() : undefined;
   const resetAt = typeof body.resetAt === "string" ? body.resetAt : undefined;
   const extra = { code, resetAt };
+  // 계약(#15 재시도 규칙): 5xx 자동 1번의 예외. 서버 설정 문제라 다시 보내도 같다.
+  if (code === "auth_not_configured") {
+    return new CheckError("notConfigured", NOT_CONFIGURED_MSG, extra);
+  }
   if (status === 401 || code === "unauthorized") {
     return new CheckError("unauthorized", "로그인이 끝나 다시 로그인해야 해요.", extra);
   }
@@ -383,6 +428,7 @@ function errorFromResponse(status: number, data: unknown): CheckError {
   if (code === "claude_refused" || status === 422) {
     return new CheckError("refused", "이 단원은 검사할 수 없었어요.", extra);
   }
+  // /api/check의 413은 #15부터 이미지 입력(화면은 보내지 않음)에서만 난다. 다시 보내도 같으므로 그 단원만 실패.
   if (code === "payload_too_large" || status === 413) {
     return new CheckError("tooLarge", "이 단원이 너무 길어서 검사할 수 없어요.", extra);
   }
@@ -395,10 +441,16 @@ function errorFromResponse(status: number, data: unknown): CheckError {
   if (status === 400) {
     return new CheckError("badRequest", "이 단원을 검사하지 못했어요.", extra);
   }
-  const message =
-    typeof body.error === "string" ? body.error : `요청이 실패했어요 (${status})`;
-  return new CheckError(kindFromStatus(status), message, extra);
+  // 계약(R-RT-32): body.error는 고정 문장이라 화면 문구로 쓰지 않는다.
+  return new CheckError(kindFromStatus(status), REQUEST_FAILED_MSG, extra);
 }
+
+/** 500 auth_not_configured */
+export const NOT_CONFIGURED_MSG =
+  "서비스 설정에 문제가 있어요. 저희가 고치는 중이니 나중에 다시 들어와 주세요.";
+
+/** code로 알 수 없는 오류 (5xx 등). 서버의 error 문장 대신 쓴다. */
+const REQUEST_FAILED_MSG = "잠시 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.";
 
 export const SERVICE_UNAVAILABLE_MSG =
   "서비스를 잠시 쓸 수 없어요. 잠시 뒤 다시 시도해 주세요.";
@@ -967,10 +1019,13 @@ function buildMockSections(): { id: string; title: string; issues: Issue[] }[] {
 //   claude_refused     2번째 단원(&fail=n)에서 422. 늘 실패, 그 단원만 "검사할 수 없었어요"
 //   check_expired      2번째 단원(&fail=n)에서 409. 모두 멈춤 → "업로드 화면으로 돌아가기"(새로고침 전까지 한 번만 남)
 //   check_not_found    2번째 단원(&fail=n)에서 404. check_expired와 같음
+//   auth_not_configured 2번째 단원(&fail=n)에서 500. 늘 실패, 모두 멈춤(재시도·이어서 검사 없음).
+//                      &at=start면 검사 시작에서 500
 //   (503과 함께) &resume502=N  503 뒤 "이어서 검사하기"로 보낸 단원 중 아직 안 보냈던 단원이 처음 N번 502를 받는다.
 //                      1이면 자동 재시도로 성공, 2 이상이면 그 단원만 실패 + "다시 검사"
 type MockErrorCode =
   | "claude_refused"
+  | "auth_not_configured"
   | "check_expired"
   | "check_not_found"
   | "section_retry_limit"
@@ -992,6 +1047,7 @@ const MOCK_ERROR_STATUS: Record<MockErrorCode, number> = {
   claude_refused: 422,
   check_expired: 409,
   check_not_found: 404,
+  auth_not_configured: 500,
 };
 
 function mockErrorParam(): MockErrorCode | null {
@@ -1027,7 +1083,12 @@ async function mockStartSession(
 ): Promise<{ session: CheckSession; quota: CheckQuota | null }> {
   await delay(500);
   const error = mockErrorParam();
-  if (error === "daily_limit" || error === "too_many_sections") {
+  const atStart = new URLSearchParams(window.location.search).get("at") === "start";
+  if (
+    error === "daily_limit" ||
+    error === "too_many_sections" ||
+    (error === "auth_not_configured" && atStart)
+  ) {
     throwApiError(mockApiError(error), "throw");
   }
   const before = await getCheckQuota();
@@ -1068,7 +1129,12 @@ async function mockCheckSection(session: CheckSession, sectionId: string): Promi
     // 진행 화면이 안내를 먼저 보여 주므로 실제 checkSection처럼 바로 옮겨 가지 않는다.
     throwApiError(mockApiError(error), "throw");
   }
-  if (error && error !== "unauthorized" && (fail !== null ? Number(fail) : 2) === index + 1) {
+  if (
+    error &&
+    error !== "unauthorized" &&
+    !(error === "auth_not_configured" && params.get("at") === "start") &&
+    (fail !== null ? Number(fail) : 2) === index + 1
+  ) {
     // 404·409는 업로드 화면으로 돌아가 다시 시작(새 checkId)한 검사가 성공하는지 보려고 탭에서 한 번만 낸다.
     const once = error === "check_expired" || error === "check_not_found";
     // 몇 번까지 실패할지: 413·422·429는 늘, 503은 검사 하나에 &times=N번(기본 1), 502는 2번, 404·409는 1번
