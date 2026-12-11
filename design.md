@@ -161,7 +161,7 @@ elevation:
 - 색은 옆 글자 색을 따른다. 상태 아이콘(✓ ✗)만 해당 의미색.
 - 아이콘만 있는 버튼은 보편 아이콘(홈, 닫기, 설정 등)만 + 툴팁 + 누르는 영역 최소 44px.
 - 같은 층위 목록에서는 전부 붙이거나 전부 빼기(All-or-none).
-- 쓰는 아이콘 예: 홈 `house`, 검사 `file-search`, 결과 `list-checks`, 업로드 `upload`, Word `file-down`, 복사 `copy`, 근거 `quote`, 맞아요 `thumbs-up`, 틀린 지적 `thumbs-down`, 피드백 `message-square`, 로그아웃 `log-out`, 오류 `alert-triangle`, 완료 `check`.
+- 쓰는 아이콘 예: 홈 `house`, 검사 `file-search`, 결과 `list-checks`, 업로드 `upload`, Word `file-down`, 복사 `copy`, 근거 `quote`, 메모에 넣기 `message-square-plus`, 안 넣기 `message-square-off`, 피드백 `message-square`, 로그아웃 `log-out`, 오류 `alert-triangle`, 완료 `check`.
 
 ---
 
@@ -213,7 +213,7 @@ elevation:
 |---|---|---|
 | 버튼 – primary | `primary` 배경, 흰 글자 `label`, 왼쪽 `sm` 아이콘 | 화면당 하나뿐인 주 행동 |
 | 버튼 – secondary | `card` 배경 + `border` 테두리, `foreground` 글자 | 돌아가기·보조 행동 |
-| 버튼 – ghost | 배경 없음, `muted-foreground` 글자 | 맞아요/틀린 지적 같은 작은 반복 행동 |
+| 버튼 – ghost | 배경 없음, `muted-foreground` 글자 | 작은 반복 행동 |
 | 링크 | `primary` 글자 + 밑줄 | 다른 화면으로 이동하는 글자 |
 | 파일 칸 | 점선 `input` 테두리 → 올리면 실선 + `success` ✓ + 파일 이름 + "3장 · 글자 읽음"(`body-sm`) | 업로드 |
 | 상태 칩 | `primary-container` 배경, `primary-on-container` 글자, 앞에 점 | 헤더 오른쪽 ("오늘 남은 검사 3회") |
@@ -221,7 +221,8 @@ elevation:
 | 요약 카드 | `brand-surface` 그라데이션, 흰 글자, 라벨 + 오른쪽 위 배지 + `kpi` 숫자 + 보조 설명 | **결과 화면 맨 위 4장만** |
 | 누락 카드 | 흰 카드 + 왼쪽 4px 중요도 띠 + 배지 + 개념(`heading-3`) + 오른쪽 `caption` "S.15" | 누락 지적 하나 |
 | 제안 상자 | `muted` 배경, `radius-md` | 누락 카드 안 "추가 제안" |
-| 근거 펼치기 | 왼쪽 2px `border` 띠 인용 + `body-sm` + "내 정리본: …" | 누락 카드 안, 접었다 폈다 |
+| 메모 세그먼트 | 테두리 상자 안 두 칸, 고른 칸 `primary-container`. 기본값 "메모에 넣기". "안 넣기"면 카드 `muted` + 배지 옆 "메모에서 뺌" | 누락 카드 안 |
+| 근거 펼치기 | 두 칸: "강의록 S.15" + 원문 / "내 정리본" + 문장 (`caption` 제목, `border` 상자, `body-sm`). PC(`sm`↑) 좌우, 휴대폰 위아래. 그 아래 "메모에 넣기 / 안 넣기" 세그먼트 | 누락 카드 안, 접었다 폈다 |
 | 진행 표시줄 | 높이 8px, `muted` 바탕 + `primary` 채움, `radius-full` | 단원 검사 진행 |
 | 알림 띠(Alert) | 화면 위쪽, 아이콘 + 문구 + (있으면) 행동 버튼 | **지금 상태**: 503 중단, 하루 횟수 소진, 일부 단원 실패 |
 | 토스트 | 아래쪽에 잠깐, 아이콘 + 문구 | **지나간 일**: "복사했어요", "소중한 피드백을 전달했어요!" |
@@ -270,6 +271,7 @@ elevation:
 | 빠진 내용 / 누락 | 오류, 틀린 곳 |
 | 근거 | 출처, 레퍼런스 |
 | 메모 달린 Word | 결과 파일, 보고서 |
+| 메모에 넣기 / 안 넣기 (평가 버튼, 기본값 메모에 넣기) · 메모에서 뺌 (안 넣기 표시) | 추가할게요 / 이미 있어요, 맞아요 / 틀린 지적, 좋아요 / 싫어요 |
 
 **패턴**
 - 버튼은 결과 동사로: "검사 시작하기", "Word 받기", "목록 복사하기", "이 단원 다시 검사하기" ("확인", "예" 금지).

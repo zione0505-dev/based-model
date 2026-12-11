@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
 import {
   Check,
@@ -9,7 +9,9 @@ import {
   House,
   ListChecks,
   MessageSquare,
+  MessageSquarePlus,
   RotateCcw,
+  Save,
   Send,
 } from "lucide-react";
 import AlertBanner from "@/components/AlertBanner";
@@ -26,6 +28,7 @@ import {
   getSummaryFile,
   CheckError,
   exportWord,
+  isCheckSaved,
   loadCheckResult,
   loadDemoResult,
   loadRatings,
@@ -36,6 +39,7 @@ import {
   sendFeedback,
   type Rating,
   type SavedCheck,
+  type StoredRatings,
 } from "@/lib/client/api";
 import type { Category, Issue } from "@/shared/types";
 
@@ -161,26 +165,108 @@ export default function ResultsPage() {
   );
 }
 
+/**
+ * 검사 결과 저장 상태 (/api/save).
+ *   saving   결과 화면이 열려 처음 저장하는 중
+ *   saved    저장함 (이미 저장한 검사·예시 결과 포함)
+ *   failed   저장하지 못함 → 알림 띠 + "다시 저장하기"
+ *   retrying "다시 저장하기"를 눌러 저장하는 중 (알림 띠는 남긴다)
+ */
+type SaveState = "saving" | "saved" | "failed" | "retrying";
+
+const NO_RATINGS: StoredRatings = { ratings: {}, sent: {} };
+
 function ResultBody({ saved, demo }: { saved: SavedCheck; demo: boolean }) {
   const { result, failedSections } = saved;
   const checkId = result.checkId;
   const [filter, setFilter] = useState<Category | null>(null);
-  // 예시 결과는 평가를 기억하지 않는다.
-  const [ratings, setRatings] = useState<Record<string, Rating>>(() =>
-    demo ? {} : loadRatings(checkId),
+
+  // 저장: 결과가 나오면 바로 한 번. 같은 검사는 다시 저장하지 않는다(새로고침·Word 받기 포함).
+  const [saveState, setSaveState] = useState<SaveState>(() =>
+    demo || isCheckSaved(checkId) ? "saved" : "saving",
   );
+  // 저장 직후 눌린 평가를 놓치지 않도록 렌더를 기다리지 않고 읽는다.
+  const savedRef = useRef(saveState === "saved");
+
+  // 평가: 고른 값(ratings)과 서버에 보낸 값(sent). 예시 결과는 기억하지 않는다.
+  const [stored, setStored] = useState<StoredRatings>(() =>
+    demo ? NO_RATINGS : loadRatings(checkId),
+  );
+  const storedRef = useRef(stored);
+  const ratings = stored.ratings;
   const [rateErrors, setRateErrors] = useState<Record<string, boolean>>({});
+  // 이슈마다 평가 요청을 순서대로 보낸다(빠르게 바꿔 눌러도 마지막 값이 남게).
+  const rateChains = useRef(new Map<string, Promise<void>>());
+
+  function updateStored(next: (prev: StoredRatings) => StoredRatings) {
+    storedRef.current = next(storedRef.current);
+    setStored(storedRef.current);
+    saveRatings(checkId, storedRef.current);
+  }
+
+  /** 이 이슈의 지금 평가를 서버로 보낸다. 저장이 끝난 뒤에만 부른다. */
+  function sendRating(issueId: string) {
+    const previous = rateChains.current.get(issueId) ?? Promise.resolve();
+    const next = previous.then(async () => {
+      const value = storedRef.current.ratings[issueId];
+      if (!value || storedRef.current.sent[issueId] === value) return;
+      try {
+        await rateIssue(checkId, issueId, value);
+        updateStored((prev) => ({ ...prev, sent: { ...prev.sent, [issueId]: value } }));
+      } catch {
+        setRateErrors((prev) => ({ ...prev, [issueId]: true }));
+      }
+    });
+    rateChains.current.set(issueId, next);
+  }
+
+  /** 저장 전에 눌렀거나 지난번에 보내지 못한 평가를 보낸다. */
+  function sendUnsentRatings() {
+    const { ratings: all, sent } = storedRef.current;
+    for (const issueId of Object.keys(all)) {
+      if (all[issueId] !== sent[issueId]) sendRating(issueId);
+    }
+  }
+
+  function save() {
+    saveCheck(checkId, result.issues, acceptedIssueIds(result.issues, storedRef.current.ratings)).then(
+      () => {
+        savedRef.current = true;
+        setSaveState("saved");
+        sendUnsentRatings();
+      },
+      () => setSaveState("failed"),
+    );
+  }
+
+  function handleRetrySave() {
+    if (saveState !== "failed") return;
+    setSaveState("retrying");
+    setRateErrors({});
+    save();
+  }
+
+  const onMount = useEffectEvent(() => {
+    if (demo) return;
+    if (savedRef.current) sendUnsentRatings();
+    else save();
+  });
+  useEffect(() => onMount(), []);
 
   function handleRate(issueId: string, rating: Rating) {
     if (ratings[issueId] === rating) return;
-    const next = { ...ratings, [issueId]: rating };
-    setRatings(next);
+    updateStored((prev) => ({ ...prev, ratings: { ...prev.ratings, [issueId]: rating } }));
     setRateErrors((prev) => ({ ...prev, [issueId]: false }));
     if (demo) return;
-    saveRatings(checkId, next);
-    rateIssue(checkId, issueId, rating).catch(() => {
-      setRateErrors((prev) => ({ ...prev, [issueId]: true }));
-    });
+    // 평가는 저장된 결과에 붙으므로, 저장 전이면 저장이 끝난 뒤 sendUnsentRatings가 보낸다.
+    if (savedRef.current) sendRating(issueId);
+  }
+
+  /** 버튼에 로딩 표시: 고른 값을 아직 보내지 못했고, 보내는 중이거나 저장을 기다리는 중 */
+  function rateSending(issueId: string): boolean {
+    if (demo || saveState === "failed" || rateErrors[issueId]) return false;
+    const value = stored.ratings[issueId];
+    return value !== undefined && value !== stored.sent[issueId];
   }
 
   // 요약 개수는 저장된 summary 대신 실제 이슈에서 센다 (필터와 숫자가 어긋나지 않게).
@@ -195,9 +281,34 @@ function ResultBody({ saved, demo }: { saved: SavedCheck; demo: boolean }) {
   const visible = filter ? result.issues.filter((i) => i.category === filter) : result.issues;
   const groups = groupBySection(visible);
   const noIssues = result.issues.length === 0;
+  // Word 메모에 들어갈 수: "안 넣기"를 누른 것만 뺀 전부 (Word 받기 버튼 숫자와 같다)
+  const memoCount = acceptedIssueIds(result.issues, ratings).length;
 
   return (
     <>
+      {/* 저장 실패: 결과는 그대로 보여 주고 다시 저장할 수 있게 한다. */}
+      {(saveState === "failed" || saveState === "retrying") && (
+        <AlertBanner
+          title="결과를 저장하지 못했어요. 평가는 저장되지 않을 수 있어요"
+          action={
+            <button
+              type="button"
+              onClick={handleRetrySave}
+              disabled={saveState === "retrying"}
+              aria-busy={saveState === "retrying" || undefined}
+              className="btn-small"
+            >
+              {saveState === "retrying" ? (
+                <Spinner />
+              ) : (
+                <Save aria-hidden="true" strokeWidth={2} className="size-icon-sm" />
+              )}
+              {saveState === "retrying" ? "저장하는 중…" : "다시 저장하기"}
+            </button>
+          }
+        />
+      )}
+
       {/* 부분 성공: 결과는 보여 주고, 위쪽 알림 띠에 검사하지 못한 단원 */}
       {failedSections.length > 0 && (
         <AlertBanner title={`검사하지 못한 단원이 ${failedSections.length}개 있어요`}>
@@ -260,11 +371,17 @@ function ResultBody({ saved, demo }: { saved: SavedCheck; demo: boolean }) {
           </div>
         </div>
         {!noIssues && (
-          <p aria-live="polite" className="break-keep text-caption text-muted-foreground">
-            {filter
-              ? `"${CATEGORY_LABEL[filter]}"만 보는 중 · 카드를 다시 누르면 전체 보기`
-              : "카드를 누르면 그 중요도만 볼 수 있어요"}
-          </p>
+          <div className="flex flex-col gap-tight sm:flex-row sm:items-center sm:justify-between">
+            <p aria-live="polite" className="break-keep text-caption text-muted-foreground">
+              {filter
+                ? `"${CATEGORY_LABEL[filter]}"만 보는 중 · 카드를 다시 누르면 전체 보기`
+                : "카드를 누르면 그 중요도만 볼 수 있어요"}
+            </p>
+            <p className="inline-flex shrink-0 items-center gap-tight text-label text-foreground">
+              <MessageSquarePlus aria-hidden="true" strokeWidth={2} className="size-icon-sm text-muted-foreground" />
+              메모에 넣을 항목 <span className="tabular-nums">{memoCount}개</span>
+            </p>
+          </div>
         )}
       </section>
 
@@ -293,6 +410,7 @@ function ResultBody({ saved, demo }: { saved: SavedCheck; demo: boolean }) {
                     rating={ratings[issue.id]}
                     onRate={(rating) => handleRate(issue.id, rating)}
                     rateError={rateErrors[issue.id]}
+                    rateSending={rateSending(issue.id)}
                   />
                 ))}
               </div>
@@ -330,7 +448,7 @@ function AgainSection({ showButton }: { showButton: boolean }) {
 type WordState =
   | { kind: "idle" }
   | { kind: "working" }
-  | { kind: "done"; notFoundCount: number; saveFailed: boolean }
+  | { kind: "done"; notFoundCount: number }
   | { kind: "error"; message: string };
 
 function WordSection({
@@ -367,18 +485,11 @@ function WordSection({
         setState({ kind: "idle" });
         return;
       }
-      // 업로드 때 받은 원본 정리본과 "틀린 지적"이 아닌 이슈 전부를 넘긴다.
+      // 업로드 때 받은 원본 정리본과 "안 넣기"를 누르지 않은 이슈 전부를 넘긴다.
+      // 검사 결과 저장은 결과 화면이 열릴 때 이미 했으므로 여기서 다시 저장하지 않는다.
       const word = await exportWord(summaryFile, issues, accepted);
       download(word.blob, word.fileName);
-      let saveFailed = false;
-      if (!demo) {
-        // 저장이 안 돼도 Word는 이미 받았다.
-        saveFailed = await saveCheck(checkId, issues, accepted).then(
-          () => false,
-          () => true,
-        );
-      }
-      setState({ kind: "done", notFoundCount: word.notFoundCount, saveFailed });
+      setState({ kind: "done", notFoundCount: word.notFoundCount });
     } catch (error) {
       setState({
         kind: "error",
@@ -412,7 +523,7 @@ function WordSection({
           {working ? "만드는 중…" : `Word 받기 (${accepted.length}개)`}
         </button>
         <p id={hintId} className="break-keep text-caption text-muted-foreground">
-          틀린 지적으로 표시한 항목은 Word에서 빠져요
+          &lsquo;안 넣기&rsquo;를 누른 항목은 메모에서 빠져요
         </p>
       </div>
       <div aria-live="polite" className="flex flex-col gap-tight empty:hidden">
@@ -425,7 +536,7 @@ function WordSection({
         )}
         {available && accepted.length === 0 && (
           <p className="break-keep text-body-sm text-muted-foreground">
-            모두 틀린 지적으로 표시해서 Word에 넣을 항목이 없어요.
+            모두 &lsquo;안 넣기&rsquo;를 눌러서 메모에 넣을 항목이 없어요.
           </p>
         )}
         {state.kind === "done" && (
@@ -441,11 +552,6 @@ function WordSection({
               <p className="break-keep text-body-sm text-muted-foreground">
                 {state.notFoundCount}개는 정리본에서 달 자리를 찾지 못해 첫 문단 메모에 모아
                 두었어요.
-              </p>
-            )}
-            {state.saveFailed && (
-              <p className="break-keep text-body-sm text-muted-foreground">
-                검사 기록은 저장하지 못했어요. 받은 Word에는 영향이 없어요.
               </p>
             )}
             {/* 자동으로 옮겨 가지 않는다. 사용자가 고른다. 주 버튼은 Word 받기 하나라 둘 다 보조 버튼이다. */}

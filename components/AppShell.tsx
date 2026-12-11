@@ -33,7 +33,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
   const { quota } = useCheckQuota();
 
   return (
-    <div className="app-theme flex flex-1 flex-col bg-background font-pretendard text-body text-foreground antialiased lg:flex-row">
+    // overflow-x-clip: 무엇이 넘쳐도 페이지 전체가 좌우로 밀리지 않게 자른다. 가로로 밀리는 것은 헤더 바 메뉴 영역뿐.
+    // (hidden과 달리 스크롤 영역을 만들지 않아 헤더 바의 sticky가 그대로 동작한다)
+    <div className="app-theme flex flex-1 flex-col overflow-x-clip bg-background font-pretendard text-body text-foreground antialiased lg:flex-row">
       {/* PC: 접힌 레일 폭만큼 자리를 잡는다. 레일은 화면에 고정되고, 펼칠 때는 본문을 밀지 않고 위에 겹친다. */}
       <div className="hidden shrink-0 lg:block lg:w-sidebar-collapsed">
         <nav

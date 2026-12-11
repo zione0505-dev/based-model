@@ -24,12 +24,6 @@ export type { ExtractPagesResult };
 
 const USE_MOCK = process.env.NEXT_PUBLIC_USE_MOCK === "1";
 
-/**
- * C의 /api/save·/api/rating·/api/feedback이 main에 들어오면 true로 바꾼다.
- * 그 전에는 실제 모드에서도 mock처럼 잠깐 기다린 뒤 성공한 것으로 둔다(없는 API라 404가 나므로).
- */
-const SAVE_APIS_READY = false;
-const FAKE_SAVE_APIS = USE_MOCK || !SAVE_APIS_READY;
 
 // ---------------------------------------------------------------------------
 // 텍스트 추출 (A의 shared/extractPages.browser. PDF 라이브러리가 서버·첫 화면 번들에 들어가지 않게 동적 import)
@@ -620,9 +614,12 @@ export async function checkSection(checkId: string, sectionId: string): Promise<
 // 평가 · 저장 · 피드백 · Word
 // ---------------------------------------------------------------------------
 
-/** 이슈 하나가 맞았는지 평가한다. 계약상 서버 값은 up/down이다. */
+/**
+ * 사용자가 직접 누른 "메모에 넣기"(correct) / "안 넣기"(wrong)를 보낸다. 계약상 서버 값은 up/down이다.
+ * 기본값(아무것도 안 누름)은 보내지 않는다.
+ */
 export async function rateIssue(checkId: string, issueId: string, rating: Rating): Promise<void> {
-  if (FAKE_SAVE_APIS) return delay(300);
+  if (USE_MOCK) return delay(300);
   await postJson("/api/rating", {
     checkId,
     issueId,
@@ -631,23 +628,43 @@ export async function rateIssue(checkId: string, issueId: string, rating: Rating
 }
 
 /**
- * Word에 넣을 이슈 ID: 전체 이슈 중 "틀린 지적"으로 표시한 것만 뺀 나머지.
+ * Word에 넣을 이슈 ID: 전체 이슈 중 "안 넣기"(wrong)를 누른 것만 뺀 나머지.
+ * 아무것도 누르지 않은 이슈는 기본값 "메모에 넣기"라 들어간다.
  * 저장(acceptedIssueIds)과 Word 메모에 같은 값을 쓴다.
  */
 export function acceptedIssueIds(issues: Issue[], ratings: Record<string, Rating>): string[] {
   return issues.filter((i) => ratings[i.id] !== "wrong").map((i) => i.id);
 }
 
-/** 합친 검사 결과와 받아들인 이슈를 저장한다. */
-export async function saveCheck(
-  checkId: string,
-  issues: Issue[],
-  accepted: string[],
-): Promise<void> {
-  if (FAKE_SAVE_APIS) return delay(300);
-  const body: SaveRequest = { checkId, issues, acceptedIssueIds: accepted };
-  // Word를 받는 중이므로 로그인 화면으로 옮겨 가지 않고 오류만 던진다.
-  await postJson("/api/save", body, { on401: "throw" });
+/** 이 탭에서 진행 중인 저장. 같은 checkId 저장이 겹치면(개발 모드의 effect 두 번 등) 요청을 하나만 보낸다. */
+const savesInFlight = new Map<string, Promise<void>>();
+
+/** 이 검사 결과를 이미 서버에 저장했는지 (새로고침해도 남는다) */
+export function isCheckSaved(checkId: string): boolean {
+  return readStorage<string>(SAVED_KEY) === checkId;
+}
+
+/**
+ * 합친 검사 결과와 받아들인 이슈를 저장한다. 결과 화면이 열릴 때 한 번 부른다.
+ * 이미 저장한 checkId면 다시 보내지 않고, 저장 중이면 그 요청을 같이 기다린다.
+ */
+export function saveCheck(checkId: string, issues: Issue[], accepted: string[]): Promise<void> {
+  if (isCheckSaved(checkId)) return Promise.resolve();
+  const running = savesInFlight.get(checkId);
+  if (running) return running;
+  const promise = (async () => {
+    if (USE_MOCK) {
+      await delay(600);
+      if (mockSaveShouldFail()) throw new CheckError("server", "(mock) 저장 실패");
+    } else {
+      const body: SaveRequest = { checkId, issues, acceptedIssueIds: accepted };
+      // 결과를 보는 중이므로 로그인 화면으로 옮겨 가지 않고 오류만 던진다(화면이 알림 띠로 알린다).
+      await postJson("/api/save", body, { on401: "throw" });
+    }
+    writeStorage(SAVED_KEY, checkId);
+  })().finally(() => savesInFlight.delete(checkId));
+  savesInFlight.set(checkId, promise);
+  return promise;
 }
 
 /**
@@ -674,7 +691,7 @@ export interface WordExport {
 
 /**
  * 메모가 달린 Word 파일을 브라우저에서 만든다. 서버(/api/export)는 부르지 않는다.
- * acceptedIssueIds에 든 이슈만 메모로 단다(= "틀린 지적"으로 표시하지 않은 이슈 전부).
+ * acceptedIssueIds에 든 이슈만 메모로 단다(= "안 넣기"를 누르지 않은 이슈 전부).
  * 기존 정리본 문장은 고치지 않고 메모만 단다.
  */
 export async function exportWord(
@@ -725,7 +742,7 @@ async function buildWordInBrowser(
 
 /** 서비스 전반 피드백을 보낸다. */
 export async function sendFeedback(checkId: string | null, text: string): Promise<void> {
-  if (FAKE_SAVE_APIS) return delay(300);
+  if (USE_MOCK) return delay(300);
   await postJson("/api/feedback", { checkId, message: text });
 }
 
@@ -798,6 +815,8 @@ function kindFromStatus(status: number): CheckErrorKind {
 const RESULT_KEY = "based-model:check-result";
 const LECTURE_KEY = "based-model:lecture";
 const RATINGS_KEY = "based-model:ratings";
+/** 서버에 저장을 마친 checkId */
+const SAVED_KEY = "based-model:saved";
 
 /** 강의록에서 읽은 글자. 원본 파일은 저장하지 않는다. */
 export interface SavedLecture {
@@ -817,7 +836,7 @@ const RESET_KEY = "based-model:reset";
  */
 export function resetCheckSession(): void {
   current = null;
-  for (const key of [RESULT_KEY, LECTURE_KEY, RATINGS_KEY]) {
+  for (const key of [RESULT_KEY, LECTURE_KEY, RATINGS_KEY, SAVED_KEY]) {
     try {
       sessionStorage.removeItem(key);
     } catch {
@@ -878,14 +897,25 @@ export function loadDemoResult(): SavedCheck {
   return { result: result as CheckResult, failedSections: [] };
 }
 
-/** 이슈별 평가. 새로고침해도 "틀린 지적" 표시가 남도록 검사별로 둔다. */
-export function loadRatings(checkId: string): Record<string, Rating> {
-  const saved = readStorage<{ checkId: string; ratings: Record<string, Rating> }>(RATINGS_KEY);
-  return saved && saved.checkId === checkId && saved.ratings ? saved.ratings : {};
+/**
+ * 이슈별 평가. 새로고침해도 "안 넣기" 선택이 남도록 검사별로 둔다.
+ * sent: 서버(/api/rating)에 보낸 값. ratings와 다른 이슈는 아직 못 보낸 것이라 저장이 끝난 뒤 다시 보낸다.
+ */
+export interface StoredRatings {
+  ratings: Record<string, Rating>;
+  sent: Record<string, Rating>;
 }
 
-export function saveRatings(checkId: string, ratings: Record<string, Rating>): boolean {
-  return writeStorage(RATINGS_KEY, { checkId, ratings });
+export function loadRatings(checkId: string): StoredRatings {
+  const saved = readStorage<{ checkId: string; ratings: Record<string, Rating>; sent?: Record<string, Rating> }>(
+    RATINGS_KEY,
+  );
+  if (!saved || saved.checkId !== checkId || !saved.ratings) return { ratings: {}, sent: {} };
+  return { ratings: saved.ratings, sent: saved.sent ?? {} };
+}
+
+export function saveRatings(checkId: string, stored: StoredRatings): boolean {
+  return writeStorage(RATINGS_KEY, { checkId, ...stored });
 }
 
 export function saveLecture(lecture: SavedLecture): boolean {
@@ -937,6 +967,8 @@ function buildMockSections(): { id: string; title: string; issues: Issue[] }[] {
 //   claude_refused     2번째 단원(&fail=n)에서 422. 늘 실패, 그 단원만 "검사할 수 없었어요"
 //   check_expired      2번째 단원(&fail=n)에서 409. 모두 멈춤 → "업로드 화면으로 돌아가기"(새로고침 전까지 한 번만 남)
 //   check_not_found    2번째 단원(&fail=n)에서 404. check_expired와 같음
+//   (503과 함께) &resume502=N  503 뒤 "이어서 검사하기"로 보낸 단원 중 아직 안 보냈던 단원이 처음 N번 502를 받는다.
+//                      1이면 자동 재시도로 성공, 2 이상이면 그 단원만 실패 + "다시 검사"
 type MockErrorCode =
   | "claude_refused"
   | "check_expired"
@@ -1019,6 +1051,10 @@ async function mockStartSession(
 }
 
 async function mockCheckSection(session: CheckSession, sectionId: string): Promise<Issue[]> {
+  // 응답을 기다리는 동안 503이 나도 "보낸 단원"이므로 보내는 순간 적는다.
+  if ((mockFailCount.get(`${session.checkId}:service_unavailable`) ?? 0) === 0) {
+    mockSentBefore503.add(`${session.checkId}:${sectionId}`);
+  }
   await delay(1000 + Math.random() * 1000);
   const index = session.outline.findIndex((item) => item.id === sectionId);
   const section = buildMockSections().find((s) => s.id === sectionId);
@@ -1052,6 +1088,21 @@ async function mockCheckSection(session: CheckSession, sectionId: string): Promi
     }
   }
 
+  // 503을 한 번 낸 뒤(이어서 검사하기) 처음 보내는 단원은 &resume502=N번 502를 받는다.
+  const resume502 = Number(params.get("resume502") ?? "0");
+  if (
+    error === "service_unavailable" &&
+    resume502 > 0 &&
+    (mockFailCount.get(`${session.checkId}:service_unavailable`) ?? 0) > 0 &&
+    !mockSentBefore503.has(`${session.checkId}:${sectionId}`)
+  ) {
+    const key = `${session.checkId}:resume502:${sectionId}`;
+    const firedSoFar = mockFailCount.get(key) ?? 0;
+    if (firedSoFar < resume502) {
+      mockFailCount.set(key, firedSoFar + 1);
+      throwApiError(mockApiError("claude_upstream_error"), "throw");
+    }
+  }
   // 주소에 ?fail=2가 있으면 2번째 단원을 실패시킨다.
   //   &reason=timeout|network|500|429  오류 종류 (기본 500)
   //   &times=N                         N번 실패한 뒤 성공 (기본 1: 자동 재시도로 살아남는다)
@@ -1068,6 +1119,22 @@ async function mockCheckSection(session: CheckSession, sectionId: string): Promi
 }
 
 const mockFailCount = new Map<string, number>();
+/** 503이 나기 전에 보낸 단원 (resume502 흉내에서 제외) */
+const mockSentBefore503 = new Set<string>();
+
+/**
+ * 결과 화면 주소의 ?saveFail=1 → 첫 저장만 실패(다시 저장하기는 성공), ?saveFail=always → 늘 실패.
+ * 실패 횟수는 탭 메모리에만 세므로 새로고침하면 다시 한 번 실패한다.
+ */
+function mockSaveShouldFail(): boolean {
+  const raw = new URLSearchParams(window.location.search).get("saveFail");
+  if (raw === null) return false;
+  if (raw === "always") return true;
+  const firedSoFar = mockFailCount.get("save") ?? 0;
+  if (firedSoFar >= (Number(raw) || 1)) return false;
+  mockFailCount.set("save", firedSoFar + 1);
+  return true;
+}
 
 const MOCK_FAIL_REASONS: Record<string, CheckErrorKind> = {
   timeout: "timeout",

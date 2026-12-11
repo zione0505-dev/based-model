@@ -252,7 +252,7 @@
   @apply inline-flex min-h-control-lg shrink-0 items-center justify-center gap-tight rounded-md border border-border bg-card px-item text-center text-label text-foreground transition-colors hover:not-disabled:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:bg-muted disabled:text-disabled-foreground lg:min-h-control-sm;
 }
 
-/* 배경 없는 버튼 (맞아요/틀린 지적 같은 작은 반복 행동) */
+/* 배경 없는 버튼 (작은 반복 행동) */
 @utility btn-ghost {
   @apply inline-flex min-h-control-lg shrink-0 items-center justify-center gap-tight rounded-md px-item text-center text-label text-muted-foreground transition-colors hover:not-disabled:bg-muted hover:not-disabled:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:text-disabled-foreground lg:min-h-control-sm;
 }

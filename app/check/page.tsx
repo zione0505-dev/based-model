@@ -116,6 +116,8 @@ export default function CheckPage() {
   const [run, setRun] = useState<Run | null>(null);
   const [states, setStates] = useState<Record<string, SectionState>>({});
   const issuesRef = useRef(new Map<string, Issue[]>());
+  // 한 번이라도 서버로 보낸 단원 (이어서 검사하기에서 자동 재시도할지 정할 때 쓴다)
+  const sentRef = useRef(new Set<string>());
   // 업로드 화면으로 돌아가면 번호를 올려, 늦게 도착한 응답을 버린다.
   const runSeq = useRef(0);
   const finishedRef = useRef(false);
@@ -228,6 +230,7 @@ export default function CheckPage() {
       loginTimer.current = null;
     }
     issuesRef.current = new Map();
+    sentRef.current = new Set();
     finishedRef.current = false;
     setRun(null);
     setStates({});
@@ -370,6 +373,7 @@ export default function CheckPage() {
     setStates((prev) => ({ ...prev, [sectionId]: { kind: "running" } }));
     for (let attempt = 0; ; attempt++) {
       try {
+        sentRef.current.add(sectionId);
         const issues = await checkSection(target.checkId, sectionId);
         if (seq !== runSeq.current) return "stale";
         issuesRef.current.set(sectionId, issues);
@@ -410,13 +414,26 @@ export default function CheckPage() {
     await runQueue(target, rest, seq, AUTO_RETRIES);
   }
 
-  /** 남은 단원을 CONCURRENCY개씩 동시에 검사한다. 번호(seq)가 바뀌면 새로 보내지 않는다. */
-  async function runQueue(target: Run, sectionIds: string[], seq: number, retries: number) {
+  /**
+   * 남은 단원을 CONCURRENCY개씩 동시에 검사한다. 번호(seq)가 바뀌면 새로 보내지 않는다.
+   * retries는 숫자 또는 단원별로 정하는 함수 (보내는 순간에 정한다).
+   */
+  async function runQueue(
+    target: Run,
+    sectionIds: string[],
+    seq: number,
+    retries: number | ((sectionId: string) => number),
+  ) {
     const queue = [...sectionIds];
     async function worker() {
       while (queue.length > 0 && seq === runSeq.current) {
         const sectionId = queue.shift()!;
-        await checkOne(target, sectionId, seq, retries);
+        await checkOne(
+          target,
+          sectionId,
+          seq,
+          typeof retries === "number" ? retries : retries(sectionId),
+        );
       }
     }
     await Promise.all(Array.from({ length: CONCURRENCY }, worker));
@@ -440,6 +457,7 @@ export default function CheckPage() {
       if (seq !== runSeq.current) return;
       const next: Run = { checkId: result.checkId, sections: result.sections };
       issuesRef.current = new Map();
+      sentRef.current = new Set();
       finishedRef.current = false;
       setQuota(result.quota);
       setNotice(null);
@@ -491,6 +509,9 @@ export default function CheckPage() {
    * 먼저 1개만 보내 서비스가 돌아왔는지 보고, 503이 아니면 나머지를 원래대로(CONCURRENCY개씩) 보낸다.
    * 그 1개도 503이면 다시 모두 멈추고 1분 동안 버튼을 막는다.
    * 다시 보내도 안 되는 단원(너무 긴 단원·검사 불가)은 그대로 둔다.
+   * 아직 한 번도 보내지 않은 단원은 일시 오류(시간 초과·네트워크·5xx·502)면 자동으로 1번 다시 보낸다.
+   * 이미 보낸 적 있는 단원은 단원마다 호출 횟수(재시도 포함 3번)가 정해져 있어 한 번씩만 보낸다.
+   * 503은 checkOne이 재시도 없이 바로 모두 멈춘다.
    */
   async function handleResume() {
     if (!run || authExpired || !serviceDown || resuming) return;
@@ -512,8 +533,8 @@ export default function CheckPage() {
     }
     const seq = ++runSeq.current;
     setResuming(true);
-    // 단원마다 호출 횟수(재시도 포함 3번)가 정해져 있어 자동 재시도 없이 한 번씩만 보낸다.
-    const outcome = await checkOne(run, first, seq, 0);
+    const retriesFor = (id: string) => (sentRef.current.has(id) ? 0 : AUTO_RETRIES);
+    const outcome = await checkOne(run, first, seq, retriesFor(first));
     if (outcome === "unavailable") {
       // handleServiceDown이 이미 모두 멈췄다. 연달아 누르지 못하게 1분 막는다.
       setResuming(false);
@@ -529,7 +550,7 @@ export default function CheckPage() {
       ...prev,
       ...Object.fromEntries(rest.map((id) => [id, { kind: "waiting" } as SectionState])),
     }));
-    await runQueue(run, rest, seq, 0);
+    await runQueue(run, rest, seq, retriesFor);
   }
 
   function handleRetry(sectionId: string) {
