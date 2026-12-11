@@ -7,6 +7,7 @@ import { QuotaNotice, RemainingChecks, useCheckQuota } from "@/components/QuotaN
 import {
   acceptedIssueIds,
   canExportWord,
+  getSummaryFile,
   CheckError,
   clearLecture,
   exportWord,
@@ -202,12 +203,12 @@ function ResultBody({ saved, demo }: { saved: SavedCheck; demo: boolean }) {
   );
 }
 
-/** 다시 검사하러 가기. 오늘 남은 검사 횟수와 제한 안내를 함께 보여 준다(지금은 mock에서만). */
+/** 다시 검사하러 가기. 오늘 남은 검사 횟수(마지막 검사 시작 때 받은 값)와 제한 안내를 함께 보여 준다. */
 function AgainSection() {
   const { quota, notice } = useCheckQuota();
   return (
     <div className="flex flex-col gap-item">
-      <QuotaNotice kind={notice} />
+      <QuotaNotice notice={notice} />
       <Link href="/check" className="btn-secondary sm:self-start">
         파일 다시 고르기
       </Link>
@@ -249,12 +250,15 @@ function WordSection({
 
   async function handleExport() {
     setState({ kind: "working" });
-    const acceptedSet = new Set(accepted);
     try {
-      const word = await exportWord(
-        checkId,
-        issues.filter((i) => acceptedSet.has(i.id)),
-      );
+      const summaryFile = getSummaryFile(checkId);
+      if (!summaryFile) {
+        setAvailable(false);
+        setState({ kind: "idle" });
+        return;
+      }
+      // 업로드 때 받은 원본 정리본과 "틀린 지적"이 아닌 이슈 전부를 넘긴다.
+      const word = await exportWord(summaryFile, issues, accepted);
       download(word.blob, word.fileName);
       let saveFailed = false;
       if (!demo) {
