@@ -3,11 +3,16 @@
 // 이메일 → 6자리 코드 → 로그인. 링크 방식은 쓰지 않는다.
 
 import { useRouter } from "next/navigation";
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { createSupabaseBrowserClient } from "@/lib/auth/client";
 import { isValidEmail, isValidOtp, normalizeOtp, OTP_LENGTH } from "@/lib/auth";
 
 type Step = "email" | "code";
+
+// 초록 주 버튼. 테마(components/theme.css)에 초록이 없어 로그인 화면에만 임의값으로 둔다.
+// #15803d 위 흰 글자 대비 약 5:1 (WCAG AA).
+const PRIMARY_BUTTON =
+  "flex min-h-control w-full items-center justify-center rounded-card bg-[#15803d] px-control-x py-tight text-center text-body font-semibold text-on-ink transition-colors hover:bg-[#166534] disabled:cursor-not-allowed disabled:bg-line-strong disabled:text-subtle";
 
 export function LoginForm({ next }: { next: string }) {
   const router = useRouter();
@@ -17,8 +22,11 @@ export function LoginForm({ next }: { next: string }) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
+  // state는 다음 렌더에야 바뀌므로, 같은 순간 두 번 보내는 것(자동 제출 + Enter 등)은 ref로 막는다.
+  const inFlight = useRef(false);
 
   async function sendCode() {
+    if (inFlight.current) return;
     setError(null);
     setInfo(null);
     const trimmed = email.trim();
@@ -26,6 +34,7 @@ export function LoginForm({ next }: { next: string }) {
       setError("이메일 형식을 확인하세요.");
       return;
     }
+    inFlight.current = true;
     setPending(true);
     try {
       const { error } = await createSupabaseBrowserClient().auth.signInWithOtp({
@@ -41,78 +50,84 @@ export function LoginForm({ next }: { next: string }) {
       setStep("code");
       setInfo(`${trimmed}로 ${OTP_LENGTH}자리 코드를 보냈습니다. 메일함(스팸함 포함)을 확인하세요.`);
     } finally {
+      inFlight.current = false;
       setPending(false);
     }
   }
 
-  async function verifyCode() {
+  async function verifyCode(token: string) {
+    if (inFlight.current) return;
     setError(null);
-    if (!isValidOtp(code)) {
+    if (!isValidOtp(token)) {
       setError(`${OTP_LENGTH}자리 숫자를 입력하세요.`);
       return;
     }
+    inFlight.current = true;
     setPending(true);
+    let ok = false;
     try {
-      const { error } = await createSupabaseBrowserClient().auth.verifyOtp({ email, token: code, type: "email" });
+      const { error } = await createSupabaseBrowserClient().auth.verifyOtp({ email, token, type: "email" });
       if (error) {
         setError(toKoreanError(error.message));
         return;
       }
+      ok = true;
       router.replace(next);
       router.refresh();
     } finally {
-      setPending(false);
+      // 성공하면 화면을 떠나는 중이므로 잠금을 풀지 않는다(이동 중 다시 제출 방지).
+      if (!ok) {
+        inFlight.current = false;
+        setPending(false);
+      }
     }
+  }
+
+  function onCodeChange(raw: string) {
+    const value = normalizeOtp(raw); // 붙여넣은 "123 456", "123-456"도 숫자만 남긴다
+    setCode(value);
+    if (value.length === OTP_LENGTH) void verifyCode(value);
   }
 
   function onSubmit(e: FormEvent) {
     e.preventDefault();
-    if (pending) return;
-    void (step === "email" ? sendCode() : verifyCode());
+    void (step === "email" ? sendCode() : verifyCode(code));
   }
 
   return (
     <form onSubmit={onSubmit} className="space-y-3">
       {step === "email" ? (
         <label className="block">
-          <span className="mb-1 block text-sm">이메일</span>
+          <span className="mb-1 block text-small">이메일</span>
           <input
             type="email"
             autoComplete="email"
             required
             value={email}
             onChange={(e) => setEmail(e.target.value)}
-            className="w-full rounded border px-3 py-2"
+            className="w-full rounded-card border border-line-strong px-3 py-2 text-body"
           />
         </label>
       ) : (
         <label className="block">
-          <span className="mb-1 block text-sm">{OTP_LENGTH}자리 코드</span>
-          <input
-            inputMode="numeric"
-            autoComplete="one-time-code"
-            maxLength={OTP_LENGTH + 2}
-            required
-            value={code}
-            onChange={(e) => setCode(normalizeOtp(e.target.value))}
-            className="w-full rounded border px-3 py-2 tracking-widest"
-          />
+          <span className="mb-1 block text-small">{OTP_LENGTH}자리 코드</span>
+          <OtpInput value={code} onChange={onCodeChange} disabled={pending} />
         </label>
       )}
 
-      {info && <p className="text-sm text-gray-600">{info}</p>}
+      {info && <p className="text-small text-muted">{info}</p>}
       {error && (
-        <p role="alert" className="text-sm text-red-600">
+        <p role="alert" className="text-small text-danger">
           {error}
         </p>
       )}
 
-      <button type="submit" disabled={pending} className="w-full rounded bg-black px-3 py-2 text-white disabled:opacity-50">
+      <button type="submit" disabled={pending} className={PRIMARY_BUTTON}>
         {pending ? "처리 중…" : step === "email" ? "코드 받기" : "로그인"}
       </button>
 
       {step === "code" && (
-        <div className="flex justify-between text-sm">
+        <div className="flex justify-between text-small">
           <button type="button" onClick={() => void sendCode()} disabled={pending} className="underline">
             코드 다시 받기
           </button>
@@ -131,6 +146,45 @@ export function LoginForm({ next }: { next: string }) {
         </div>
       )}
     </form>
+  );
+}
+
+/**
+ * 6칸으로 보이는 코드 입력. 실제 입력은 input 하나라서 붙여넣기·문자 자동 채우기(one-time-code)가 그대로 된다.
+ * 칸은 그림일 뿐이고(aria-hidden), 투명한 input이 칸 전체를 덮어 눌린 곳과 상관없이 입력을 받는다.
+ */
+function OtpInput({ value, onChange, disabled }: { value: string; onChange: (v: string) => void; disabled: boolean }) {
+  const [focused, setFocused] = useState(false);
+  const active = Math.min(value.length, OTP_LENGTH - 1);
+
+  return (
+    <div className="relative">
+      <div aria-hidden="true" className="grid grid-cols-6 gap-2">
+        {Array.from({ length: OTP_LENGTH }, (_, i) => (
+          <div
+            key={i}
+            className={`flex h-14 items-center justify-center rounded-card border-2 text-title font-semibold tabular-nums ${
+              focused && i === active ? "border-ink" : "border-line-strong"
+            } ${disabled ? "bg-surface-hover" : "bg-surface"}`}
+          >
+            {value[i] ?? ""}
+          </div>
+        ))}
+      </div>
+      <input
+        type="text"
+        inputMode="numeric"
+        autoComplete="one-time-code"
+        required
+        value={value}
+        readOnly={disabled} // disabled면 포커스가 빠지므로 확인 중에는 readOnly로 막는다
+        onChange={(e) => onChange(e.target.value)}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
+        // 숫자는 위 칸에 보이므로 input 글자·커서는 투명하게. 16px 이상이라 iOS가 확대하지 않는다.
+        className="absolute inset-0 h-full w-full bg-transparent text-body text-transparent caret-transparent outline-none selection:bg-transparent"
+      />
+    </div>
   );
 }
 
