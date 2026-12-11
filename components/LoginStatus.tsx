@@ -26,8 +26,10 @@ function initial(email: string | null): string {
  * variant "header"(태블릿·모바일 헤더 바): 로그인 안 했으면 "로그인하기" 아이콘 버튼, 했으면 이니셜 아바타.
  *   아바타를 누르면 이메일과 "로그아웃"이 아래로 열린다.
  * variant "sidebar"(PC 레일): RailAccount. 레일을 펼치면 이름과 "로그아웃"이 아바타 옆에 보인다.
+ * variant 생략("inline", 예전 모양): 로그인 안 했으면 "로그인", 했으면 이메일 앞부분 + "로그아웃" 버튼을 늘 보여 준다.
+ *   app/check/layout.tsx·app/results/layout.tsx(C 담당)가 이 모양으로 쓴다.
  */
-export default function LoginStatus({ variant }: { variant: "sidebar" | "header" }) {
+export default function LoginStatus({ variant = "inline" }: { variant?: "sidebar" | "header" | "inline" }) {
   const [status, setStatus] = useState<Status>({ kind: "checking" });
   const [open, setOpen] = useState(false);
   const menuId = useId();
@@ -66,6 +68,7 @@ export default function LoginStatus({ variant }: { variant: "sidebar" | "header"
   }, [open]);
 
   if (onBrand) return <RailAccount status={status} />;
+  if (variant === "inline") return <InlineAccount status={status} />;
 
   const iconButton =
     "flex size-icon-button items-center justify-center rounded-full text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card";
@@ -165,6 +168,32 @@ function RailAccount({ status }: { status: Status }) {
           <LogoutButton className="rounded-sm text-body-sm text-brand-surface-muted underline-offset-4 transition-colors hover:not-disabled:text-brand-surface-fg hover:not-disabled:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-accent disabled:cursor-wait" />
         )}
       </div>
+    </div>
+  );
+}
+
+/**
+ * 예전 모양(variant 생략): 로그인 안 했으면 "로그인" 링크, 했으면 이메일 앞부분 + "로그아웃" 버튼.
+ * 확인하는 동안에도 같은 높이를 잡아 두어 아래 내용이 밀리지 않게 한다.
+ */
+function InlineAccount({ status }: { status: Status }) {
+  return (
+    <div className="flex min-h-control-sm min-w-0 items-center justify-end gap-item text-body-sm">
+      {/* 로그인 화면은 <a>로 전체 페이지를 새로 연다. <Link>는 이전 로그인 폼 단계가 남는다. */}
+      {status.kind === "guest" && (
+        <a href={loginHref("/")} className="link flex min-h-control-sm items-center font-semibold">
+          로그인
+        </a>
+      )}
+      {status.kind === "user" && (
+        <>
+          <span className="min-w-0 truncate text-muted-foreground" title={status.account.email ?? undefined}>
+            <span className="sr-only">로그인: </span>
+            {displayName(status.account.email)}
+          </span>
+          {status.account.canLogout && <LogoutButton className="btn-small" />}
+        </>
+      )}
     </div>
   );
 }
