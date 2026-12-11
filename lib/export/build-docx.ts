@@ -20,6 +20,8 @@ export function buildDocxZip(paragraphs: NoteParagraph[]): JSZip {
       `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
       `<Default Extension="xml" ContentType="application/xml"/>` +
       `<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>` +
+      `<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>` +
+      `<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>` +
       `</Types>`,
   );
   add(
@@ -32,7 +34,36 @@ export function buildDocxZip(paragraphs: NoteParagraph[]): JSZip {
   add(
     "word/_rels/document.xml.rels",
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-      `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>`,
+      `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+      `<Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>` +
+      `<Relationship Id="rIdSettings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>` +
+      `</Relationships>`,
+  );
+  // 서식이 없으면 Word가 한국어 기본값(양쪽 맞춤)으로 열어, PDF 줄마다 넣은 w:br 앞에서 글자 사이가 크게 벌어진다.
+  // 왼쪽 맞춤·맑은 고딕 10.5pt·문단 뒤 간격을 기본값으로 둔다.
+  add(
+    "word/styles.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+      `<w:styles xmlns:w="${W_NS}">` +
+      `<w:docDefaults>` +
+      `<w:rPrDefault><w:rPr><w:rFonts w:ascii="Malgun Gothic" w:hAnsi="Malgun Gothic" w:eastAsia="맑은 고딕" w:cs="Malgun Gothic"/>` +
+      `<w:sz w:val="21"/><w:szCs w:val="21"/><w:lang w:val="en-US" w:eastAsia="ko-KR"/></w:rPr></w:rPrDefault>` +
+      `<w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="300" w:lineRule="auto"/><w:jc w:val="left"/></w:pPr></w:pPrDefault>` +
+      `</w:docDefaults>` +
+      `<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/>` +
+      `<w:pPr><w:jc w:val="left"/></w:pPr></w:style>` +
+      `</w:styles>`,
+  );
+  // 호환 모드가 아닌 최신 Word 문서로 열리게 한다. 줄 끝 강제 줄바꿈 앞을 벌리지 않는 설정도 같이 둔다.
+  add(
+    "word/settings.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+      `<w:settings xmlns:w="${W_NS}">` +
+      `<w:defaultTabStop w:val="800"/>` +
+      `<w:compat><w:doNotExpandShiftReturn/>` +
+      `<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>` +
+      `</w:compat>` +
+      `</w:settings>`,
   );
   add(
     "word/document.xml",
