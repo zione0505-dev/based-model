@@ -5,6 +5,7 @@ import Link from "next/link";
 import {
   Check,
   CircleCheck,
+  Copy,
   FileDown,
   House,
   ListChecks,
@@ -21,6 +22,7 @@ import { QuotaNotice, useCheckQuota } from "@/components/QuotaNotice";
 import Spinner from "@/components/Spinner";
 import StartLink from "@/components/StartLink";
 import { useToast } from "@/components/Toast";
+import { buildIssuePrompt } from "@/lib/export/prompt";
 import {
   acceptedIssueIds,
   canExportWord,
@@ -424,6 +426,7 @@ function ResultBody({ saved, demo }: { saved: SavedCheck; demo: boolean }) {
           ))}
 
           <WordSection checkId={checkId} issues={result.issues} ratings={ratings} demo={demo} />
+          <PromptSection issues={result.issues} ratings={ratings} />
         </div>
       )}
 
@@ -667,6 +670,56 @@ function FeedbackSection({ checkId }: { checkId: string | null }) {
             </button>
           </div>
         </form>
+      )}
+      {toast.node}
+    </section>
+  );
+}
+
+/**
+ * 프롬프트로 복사: 정리본을 PDF로 쓰는 사람이 Claude 등에 붙여 넣어 정리본을 보충하게 한다.
+ * Word와 같은 항목("안 넣기"만 뺀 전부)을 중요도 순 글자로 만들어 클립보드에 넣는다. 서버는 부르지 않는다.
+ */
+function PromptSection({ issues, ratings }: { issues: Issue[]; ratings: Record<string, Rating> }) {
+  const [failed, setFailed] = useState(false);
+  const toast = useToast();
+  const hintId = useId();
+  const picked = issues.filter((i) => ratings[i.id] !== "wrong");
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(buildIssuePrompt(picked));
+      setFailed(false);
+      toast.show("복사했어요");
+    } catch {
+      setFailed(true);
+    }
+  }
+
+  return (
+    <section aria-labelledby="prompt-heading" className="card flex flex-col gap-stack">
+      <h2 id="prompt-heading" className="text-heading-2">
+        AI에 붙여 넣을 프롬프트
+      </h2>
+      <div className="flex flex-col gap-tight sm:flex-row sm:items-center sm:gap-stack">
+        <button
+          type="button"
+          onClick={handleCopy}
+          disabled={picked.length === 0}
+          aria-describedby={hintId}
+          className="btn-secondary"
+        >
+          <Copy aria-hidden="true" strokeWidth={2} className="size-icon-sm" />
+          {`프롬프트 복사 (${picked.length}개)`}
+        </button>
+        <p id={hintId} className="break-keep text-caption text-muted-foreground">
+          정리본을 PDF로 쓴다면, 정리본과 함께 Claude에 붙여 넣어 보충해 달라고 하세요
+        </p>
+      </div>
+      {failed && (
+        <p aria-live="polite" className="break-keep text-body-sm text-muted-foreground">
+          복사하지 못했어요. 브라우저에서 클립보드 권한을 허용한 뒤 다시 눌러 주세요.
+        </p>
       )}
       {toast.node}
     </section>
