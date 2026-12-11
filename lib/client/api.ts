@@ -14,7 +14,7 @@ import type {
 } from "@/shared/types";
 import type { OutlinedParagraph } from "@/shared/paragraphs";
 import { MAX_SECTIONS, splitSections } from "@/shared/sections";
-import { hasSupabaseEnv, loginRedirectPath, safeNextPath } from "@/lib/auth";
+import { hasSupabaseEnv, LOGIN_PATH, loginRedirectPath, safeNextPath } from "@/lib/auth";
 import { createSupabaseBrowserClient } from "@/lib/auth/client";
 import mockResult from "@/shared/mock-result.json";
 import demoResult from "./demoResult.json";
@@ -24,12 +24,6 @@ export type { ExtractPagesResult };
 
 const USE_MOCK = process.env.NEXT_PUBLIC_USE_MOCK === "1";
 
-/**
- * C의 /api/save·/api/rating·/api/feedback이 main에 들어오면 true로 바꾼다.
- * 그 전에는 실제 모드에서도 mock처럼 잠깐 기다린 뒤 성공한 것으로 둔다(없는 API라 404가 나므로).
- */
-const SAVE_APIS_READY = false;
-const FAKE_SAVE_APIS = USE_MOCK || !SAVE_APIS_READY;
 
 // ---------------------------------------------------------------------------
 // 텍스트 추출 (A의 shared/extractPages.browser. PDF 라이브러리가 서버·첫 화면 번들에 들어가지 않게 동적 import)
@@ -37,10 +31,10 @@ const FAKE_SAVE_APIS = USE_MOCK || !SAVE_APIS_READY;
 
 /** 계약 문서의 ExtractError.code별 안내 문구 */
 const EXTRACT_ERROR_MSG: Record<string, string> = {
-  UNSUPPORTED_FORMAT: "강의록은 PDF, 정리본은 Word(docx)·PDF·TXT 파일만 올릴 수 있어요.",
-  SCANNED_PDF: "글자를 읽을 수 없는 PDF예요. 스캔본이라면 글자 인식(OCR)을 거친 파일을 올려 주세요.",
+  UNSUPPORTED_FORMAT: "읽을 수 없는 형식이에요. 강의록은 PDF로, 정리본은 Word(docx)·PDF·TXT로 올려 주세요.",
+  SCANNED_PDF: "글자를 읽을 수 없는 스캔본이에요. 글자가 선택되는 PDF(글자 인식을 거친 PDF)로 올려 주세요.",
   ENCRYPTED_PDF: "암호가 걸린 PDF예요. 암호를 해제한 뒤 다시 올려 주세요.",
-  CORRUPT_FILE: "파일을 열 수 없어요. 파일이 손상되지 않았는지 확인해 주세요.",
+  CORRUPT_FILE: "문서를 열지 못했어요. 손상되지 않았는지 살펴본 뒤 다시 올려 주세요.",
 };
 
 function loadExtractor() {
@@ -83,7 +77,7 @@ export async function extractPages(
     if (error instanceof ExtractError && error.code === "SCANNED_PDF") {
       return { pages: [], numPages: 0, emptyPages: [], isScanned: true, totalChars: 0 };
     }
-    throw await extractFailure(error, "이 파일은 읽어 오지 못했어요. 다른 파일로 한 번 더 올려 주시겠어요?");
+    throw await extractFailure(error, "이 강의록을 읽어 오지 못했어요. 다른 강의록 PDF로 다시 올려 주세요.");
   }
 }
 
@@ -108,25 +102,64 @@ export async function isLoggedIn(): Promise<boolean> {
 }
 
 export interface LoginAccount {
-  /** 로그인한 이메일. mock에서 실제 세션이 없으면 null */
+  /** 로그인한 이메일. mock 가짜 사용자는 null */
   email: string | null;
-  /** 실제 Supabase 세션이 있어 로그아웃할 수 있는지 (mock의 가짜 로그인은 false) */
+  /** 화면에 보일 이름: 이메일 앞부분(minseo@… → minseo). mock 가짜 사용자는 "테스트 사용자" */
+  name: string;
+  /** 아바타 이니셜: 이메일 첫 글자(대문자). mock 가짜 사용자는 "T" */
+  initial: string;
+  /** 로그아웃 버튼을 보여 줄지 */
   canLogout: boolean;
+  /**
+   * mock 가짜 사용자인지. true면 로그아웃은 실제 signOut 없이 /login으로만 옮겨 간다(mockLogout).
+   * false면 lib/auth의 LogoutButton(signOut + 전체 새로고침으로 /login)을 쓴다.
+   */
+  mock: boolean;
+}
+
+/** mock 모드에서 실제 세션이 없을 때 보여 줄 가짜 사용자 */
+const MOCK_ACCOUNT: LoginAccount = {
+  email: null,
+  name: "테스트 사용자",
+  initial: "T",
+  canLogout: true,
+  mock: true,
+};
+
+function realAccount(email: string | null): LoginAccount {
+  const at = email ? email.indexOf("@") : -1;
+  const first = email?.trim()[0];
+  return {
+    email,
+    name: email ? (at > 0 ? email.slice(0, at) : email) : "로그인됨",
+    initial: first ? first.toUpperCase() : "나",
+    canLogout: true,
+    mock: false,
+  };
 }
 
 /**
  * 로그인한 사람의 표시용 정보. 로그인 여부 자체는 isLoggedIn()으로 확인하고,
- * 로그인했을 때 화면에 보여 줄 이메일을 여기서 받는다.
+ * 로그인했을 때 화면에 보여 줄 이름·이니셜과 로그아웃 방식을 여기서 받는다.
+ * 실제 Supabase 세션이 있으면 그 사용자. mock인데 세션이 없으면 가짜 사용자("테스트 사용자", T).
  */
 export async function getLoginAccount(): Promise<LoginAccount> {
-  if (!hasSupabaseEnv()) return { email: null, canLogout: false };
+  const noSession: LoginAccount = USE_MOCK
+    ? MOCK_ACCOUNT
+    : { email: null, name: "로그인됨", initial: "나", canLogout: false, mock: false };
+  if (!hasSupabaseEnv()) return noSession;
   try {
     const { data } = await createSupabaseBrowserClient().auth.getSession();
     const user = data.session?.user;
-    return user ? { email: user.email ?? null, canLogout: true } : { email: null, canLogout: false };
+    return user ? realAccount(user.email ?? null) : noSession;
   } catch {
-    return { email: null, canLogout: false };
+    return noSession;
   }
+}
+
+/** mock 가짜 사용자의 로그아웃: 실제 로그아웃 없이 /login을 전체 페이지로 연다(실제와 같은 이동). */
+export function mockLogout(): void {
+  window.location.assign(LOGIN_PATH);
 }
 
 /** "검사 시작"이 보낼 주소. 로그인했으면 /check, 아니면 로그인 화면(돌아올 곳 /check). */
@@ -213,14 +246,19 @@ function mockQuotaSeed(): string | null {
 function rememberQuota(quota: CheckQuota | null): void {
   if (quota) {
     writeStorage(QUOTA_KEY, USE_MOCK ? { ...quota, mockSeed: mockQuotaSeed() } : quota);
-    return;
+  } else {
+    try {
+      sessionStorage.removeItem(QUOTA_KEY);
+    } catch {
+      // 저장소를 못 쓰는 환경이면 지울 것도 없다.
+    }
   }
-  try {
-    sessionStorage.removeItem(QUOTA_KEY);
-  } catch {
-    // 저장소를 못 쓰는 환경이면 지울 것도 없다.
-  }
+  // 헤더의 "오늘 남은 검사" 칩 등 같은 탭의 다른 자리도 새 값을 읽게 알린다.
+  window.dispatchEvent(new Event(QUOTA_CHANGED_EVENT));
 }
+
+/** 남은 검사 횟수가 바뀌었을 때 window에 보내는 이벤트 이름 (useCheckQuota가 듣는다) */
+export const QUOTA_CHANGED_EVENT = "based-model:quota-changed";
 
 /**
  * mock에서 안내 문구 자리를 미리 보기 위한 값: ?quotaNotice=daily|sections.
@@ -274,6 +312,7 @@ export type CheckErrorKind =
   | "refused" // 검사 엔진이 이 단원 검사를 거절함 422 claude_refused (그 단원만, 다시 검사 없음)
   | "badRequest" // 요청 형식 문제 400 invalid_section 등 (그 단원만, 다시 보내도 같아서 다시 검사 없음)
   | "checkGone" // 이 checkId를 더 쓸 수 없음 404 check_not_found · 409 check_expired · 400 invalid_check_id (처음부터 다시)
+  | "notConfigured" // 서버 설정 문제 500 auth_not_configured (재시도 없음, 모두 멈춤)
   | "other";
 
 export class CheckError extends Error {
@@ -312,6 +351,7 @@ export function canRetryManually(kind: CheckErrorKind): boolean {
 
 /** 다시 보내도 결과가 같아 "다시 검사" 버튼을 숨기는 오류 */
 const NO_MANUAL_RETRY = new Set<CheckErrorKind>([
+  "notConfigured",
   "tooLarge",
   "unavailable",
   "retryLimit",
@@ -347,6 +387,10 @@ function errorFromResponse(status: number, data: unknown): CheckError {
   const code = typeof body.code === "string" ? body.code.toLowerCase() : undefined;
   const resetAt = typeof body.resetAt === "string" ? body.resetAt : undefined;
   const extra = { code, resetAt };
+  // 계약(#15 재시도 규칙): 5xx 자동 1번의 예외. 서버 설정 문제라 다시 보내도 같다.
+  if (code === "auth_not_configured") {
+    return new CheckError("notConfigured", NOT_CONFIGURED_MSG, extra);
+  }
   if (status === 401 || code === "unauthorized") {
     return new CheckError("unauthorized", "로그인이 끝나 다시 로그인해야 해요.", extra);
   }
@@ -360,7 +404,7 @@ function errorFromResponse(status: number, data: unknown): CheckError {
   if (code === "too_many_sections") {
     return new CheckError(
       "tooManySections",
-      `목차가 너무 많아요(최대 ${MAX_SECTIONS}개). 정리본을 나눠서 올려 주세요.`,
+      `단원이 너무 많아요(최대 ${MAX_SECTIONS}개). 정리본을 나눠서 올려 주세요.`,
       extra,
     );
   }
@@ -384,6 +428,7 @@ function errorFromResponse(status: number, data: unknown): CheckError {
   if (code === "claude_refused" || status === 422) {
     return new CheckError("refused", "이 단원은 검사할 수 없었어요.", extra);
   }
+  // /api/check의 413은 #15부터 이미지 입력(화면은 보내지 않음)에서만 난다. 다시 보내도 같으므로 그 단원만 실패.
   if (code === "payload_too_large" || status === 413) {
     return new CheckError("tooLarge", "이 단원이 너무 길어서 검사할 수 없어요.", extra);
   }
@@ -396,10 +441,16 @@ function errorFromResponse(status: number, data: unknown): CheckError {
   if (status === 400) {
     return new CheckError("badRequest", "이 단원을 검사하지 못했어요.", extra);
   }
-  const message =
-    typeof body.error === "string" ? body.error : `요청이 실패했어요 (${status})`;
-  return new CheckError(kindFromStatus(status), message, extra);
+  // 계약(R-RT-32): body.error는 고정 문장이라 화면 문구로 쓰지 않는다.
+  return new CheckError(kindFromStatus(status), REQUEST_FAILED_MSG, extra);
 }
+
+/** 500 auth_not_configured */
+export const NOT_CONFIGURED_MSG =
+  "서비스 설정에 문제가 있어요. 저희가 고치는 중이니 나중에 다시 들어와 주세요.";
+
+/** code로 알 수 없는 오류 (5xx 등). 서버의 error 문장 대신 쓴다. */
+const REQUEST_FAILED_MSG = "잠시 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.";
 
 export const SERVICE_UNAVAILABLE_MSG =
   "서비스를 잠시 쓸 수 없어요. 잠시 뒤 다시 시도해 주세요.";
@@ -511,7 +562,7 @@ async function realStartSession(
   if (sections.length === 0 || !paragraphs.some((p) => p.text.trim() !== "")) {
     throw new CheckError(
       "other",
-      "정리본에서 글자를 찾지 못했어요. 글자가 들어 있는 파일로 올려 주시겠어요?",
+      "정리본에서 글자를 찾지 못했어요. 글자가 들어 있는 정리본으로 다시 올려 주세요.",
     );
   }
   // checkId는 서버가 발급한 값만 쓴다. 하루 횟수도 여기서 1 줄어든다.
@@ -550,7 +601,7 @@ async function readNote(
   } catch (error) {
     throw await extractFailure(
       error,
-      "정리본을 읽어 오지 못했어요. 다른 파일로 한 번 더 올려 주시겠어요?",
+      "정리본을 읽어 오지 못했어요. 다른 정리본으로 다시 올려 주세요.",
     );
   }
 }
@@ -615,9 +666,12 @@ export async function checkSection(checkId: string, sectionId: string): Promise<
 // 평가 · 저장 · 피드백 · Word
 // ---------------------------------------------------------------------------
 
-/** 이슈 하나가 맞았는지 평가한다. 계약상 서버 값은 up/down이다. */
+/**
+ * 사용자가 직접 누른 "메모에 넣기"(correct) / "안 넣기"(wrong)를 보낸다. 계약상 서버 값은 up/down이다.
+ * 기본값(아무것도 안 누름)은 보내지 않는다.
+ */
 export async function rateIssue(checkId: string, issueId: string, rating: Rating): Promise<void> {
-  if (FAKE_SAVE_APIS) return delay(300);
+  if (USE_MOCK) return delay(300);
   await postJson("/api/rating", {
     checkId,
     issueId,
@@ -626,23 +680,43 @@ export async function rateIssue(checkId: string, issueId: string, rating: Rating
 }
 
 /**
- * Word에 넣을 이슈 ID: 전체 이슈 중 "틀린 지적"으로 표시한 것만 뺀 나머지.
+ * Word에 넣을 이슈 ID: 전체 이슈 중 "안 넣기"(wrong)를 누른 것만 뺀 나머지.
+ * 아무것도 누르지 않은 이슈는 기본값 "메모에 넣기"라 들어간다.
  * 저장(acceptedIssueIds)과 Word 메모에 같은 값을 쓴다.
  */
 export function acceptedIssueIds(issues: Issue[], ratings: Record<string, Rating>): string[] {
   return issues.filter((i) => ratings[i.id] !== "wrong").map((i) => i.id);
 }
 
-/** 합친 검사 결과와 받아들인 이슈를 저장한다. */
-export async function saveCheck(
-  checkId: string,
-  issues: Issue[],
-  accepted: string[],
-): Promise<void> {
-  if (FAKE_SAVE_APIS) return delay(300);
-  const body: SaveRequest = { checkId, issues, acceptedIssueIds: accepted };
-  // Word를 받는 중이므로 로그인 화면으로 옮겨 가지 않고 오류만 던진다.
-  await postJson("/api/save", body, { on401: "throw" });
+/** 이 탭에서 진행 중인 저장. 같은 checkId 저장이 겹치면(개발 모드의 effect 두 번 등) 요청을 하나만 보낸다. */
+const savesInFlight = new Map<string, Promise<void>>();
+
+/** 이 검사 결과를 이미 서버에 저장했는지 (새로고침해도 남는다) */
+export function isCheckSaved(checkId: string): boolean {
+  return readStorage<string>(SAVED_KEY) === checkId;
+}
+
+/**
+ * 합친 검사 결과와 받아들인 이슈를 저장한다. 결과 화면이 열릴 때 한 번 부른다.
+ * 이미 저장한 checkId면 다시 보내지 않고, 저장 중이면 그 요청을 같이 기다린다.
+ */
+export function saveCheck(checkId: string, issues: Issue[], accepted: string[]): Promise<void> {
+  if (isCheckSaved(checkId)) return Promise.resolve();
+  const running = savesInFlight.get(checkId);
+  if (running) return running;
+  const promise = (async () => {
+    if (USE_MOCK) {
+      await delay(600);
+      if (mockSaveShouldFail()) throw new CheckError("server", "(mock) 저장 실패");
+    } else {
+      const body: SaveRequest = { checkId, issues, acceptedIssueIds: accepted };
+      // 결과를 보는 중이므로 로그인 화면으로 옮겨 가지 않고 오류만 던진다(화면이 알림 띠로 알린다).
+      await postJson("/api/save", body, { on401: "throw" });
+    }
+    writeStorage(SAVED_KEY, checkId);
+  })().finally(() => savesInFlight.delete(checkId));
+  savesInFlight.set(checkId, promise);
+  return promise;
 }
 
 /**
@@ -669,7 +743,7 @@ export interface WordExport {
 
 /**
  * 메모가 달린 Word 파일을 브라우저에서 만든다. 서버(/api/export)는 부르지 않는다.
- * acceptedIssueIds에 든 이슈만 메모로 단다(= "틀린 지적"으로 표시하지 않은 이슈 전부).
+ * acceptedIssueIds에 든 이슈만 메모로 단다(= "안 넣기"를 누르지 않은 이슈 전부).
  * 기존 정리본 문장은 고치지 않고 메모만 단다.
  */
 export async function exportWord(
@@ -690,7 +764,7 @@ export async function exportWord(
     return { ...(await buildWordInBrowser(summaryFile, picked)), fileName };
   } catch (error) {
     if (error instanceof CheckError) throw error;
-    throw new CheckError("other", "Word 파일을 만들지 못했어요. 잠시 뒤 다시 눌러 주세요.");
+    throw new CheckError("other", "메모 달린 Word를 만들지 못했어요. 잠시 뒤 Word 받기를 다시 눌러 주세요.");
   }
 }
 
@@ -720,7 +794,7 @@ async function buildWordInBrowser(
 
 /** 서비스 전반 피드백을 보낸다. */
 export async function sendFeedback(checkId: string | null, text: string): Promise<void> {
-  if (FAKE_SAVE_APIS) return delay(300);
+  if (USE_MOCK) return delay(300);
   await postJson("/api/feedback", { checkId, message: text });
 }
 
@@ -793,6 +867,8 @@ function kindFromStatus(status: number): CheckErrorKind {
 const RESULT_KEY = "based-model:check-result";
 const LECTURE_KEY = "based-model:lecture";
 const RATINGS_KEY = "based-model:ratings";
+/** 서버에 저장을 마친 checkId */
+const SAVED_KEY = "based-model:saved";
 
 /** 강의록에서 읽은 글자. 원본 파일은 저장하지 않는다. */
 export interface SavedLecture {
@@ -800,6 +876,31 @@ export interface SavedLecture {
   pages: ExtractedPage[];
   numPages: number;
   totalChars: number;
+}
+
+const RESET_KEY = "based-model:reset";
+
+/**
+ * "다른 정리본 검사하기"·"정리본·강의록 다시 올리기": 이전 검사 정보를 모두 지운다.
+ * 이 탭 메모리의 검사(checkId·원본 정리본)와 sessionStorage의 결과·강의록 글자·평가를 지우고,
+ * 초기화 번호(getResetMarker)를 새로 적는다. 화면은 이 번호가 바뀐 것을 보고 이미 그려 둔 이전 상태를 비운다
+ * (뒤로 가기 캐시나 router가 보존한 화면도). 오늘 남은 검사 횟수는 이전 검사 정보가 아니므로 남긴다.
+ */
+export function resetCheckSession(): void {
+  current = null;
+  for (const key of [RESULT_KEY, LECTURE_KEY, RATINGS_KEY, SAVED_KEY]) {
+    try {
+      sessionStorage.removeItem(key);
+    } catch {
+      // 저장소를 못 쓰는 환경이면 지울 것도 없다.
+    }
+  }
+  writeStorage(RESET_KEY, `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+}
+
+/** 마지막 초기화 번호. 한 번도 초기화하지 않았으면 null */
+export function getResetMarker(): string | null {
+  return readStorage<string>(RESET_KEY);
 }
 
 function readStorage<T>(key: string): T | null {
@@ -826,6 +927,8 @@ export interface SavedCheck {
   result: CheckResult;
   /** 검사하지 못해 결과에서 빠진 단원 제목 */
   failedSections: string[];
+  /** 이 검사의 전체 단원 수 (요약 카드 "검사한 단원 n/n"). 예전 저장값·예시에는 없을 수 있다 */
+  totalSections?: number;
 }
 
 export function saveCheckResult(saved: SavedCheck): boolean {
@@ -846,14 +949,25 @@ export function loadDemoResult(): SavedCheck {
   return { result: result as CheckResult, failedSections: [] };
 }
 
-/** 이슈별 평가. 새로고침해도 "틀린 지적" 표시가 남도록 검사별로 둔다. */
-export function loadRatings(checkId: string): Record<string, Rating> {
-  const saved = readStorage<{ checkId: string; ratings: Record<string, Rating> }>(RATINGS_KEY);
-  return saved && saved.checkId === checkId && saved.ratings ? saved.ratings : {};
+/**
+ * 이슈별 평가. 새로고침해도 "안 넣기" 선택이 남도록 검사별로 둔다.
+ * sent: 서버(/api/rating)에 보낸 값. ratings와 다른 이슈는 아직 못 보낸 것이라 저장이 끝난 뒤 다시 보낸다.
+ */
+export interface StoredRatings {
+  ratings: Record<string, Rating>;
+  sent: Record<string, Rating>;
 }
 
-export function saveRatings(checkId: string, ratings: Record<string, Rating>): boolean {
-  return writeStorage(RATINGS_KEY, { checkId, ratings });
+export function loadRatings(checkId: string): StoredRatings {
+  const saved = readStorage<{ checkId: string; ratings: Record<string, Rating>; sent?: Record<string, Rating> }>(
+    RATINGS_KEY,
+  );
+  if (!saved || saved.checkId !== checkId || !saved.ratings) return { ratings: {}, sent: {} };
+  return { ratings: saved.ratings, sent: saved.sent ?? {} };
+}
+
+export function saveRatings(checkId: string, stored: StoredRatings): boolean {
+  return writeStorage(RATINGS_KEY, { checkId, ...stored });
 }
 
 export function saveLecture(lecture: SavedLecture): boolean {
@@ -905,8 +1019,13 @@ function buildMockSections(): { id: string; title: string; issues: Issue[] }[] {
 //   claude_refused     2번째 단원(&fail=n)에서 422. 늘 실패, 그 단원만 "검사할 수 없었어요"
 //   check_expired      2번째 단원(&fail=n)에서 409. 모두 멈춤 → "업로드 화면으로 돌아가기"(새로고침 전까지 한 번만 남)
 //   check_not_found    2번째 단원(&fail=n)에서 404. check_expired와 같음
+//   auth_not_configured 2번째 단원(&fail=n)에서 500. 늘 실패, 모두 멈춤(재시도·이어서 검사 없음).
+//                      &at=start면 검사 시작에서 500
+//   (503과 함께) &resume502=N  503 뒤 "이어서 검사하기"로 보낸 단원 중 아직 안 보냈던 단원이 처음 N번 502를 받는다.
+//                      1이면 자동 재시도로 성공, 2 이상이면 그 단원만 실패 + "다시 검사"
 type MockErrorCode =
   | "claude_refused"
+  | "auth_not_configured"
   | "check_expired"
   | "check_not_found"
   | "section_retry_limit"
@@ -928,6 +1047,7 @@ const MOCK_ERROR_STATUS: Record<MockErrorCode, number> = {
   claude_refused: 422,
   check_expired: 409,
   check_not_found: 404,
+  auth_not_configured: 500,
 };
 
 function mockErrorParam(): MockErrorCode | null {
@@ -963,7 +1083,12 @@ async function mockStartSession(
 ): Promise<{ session: CheckSession; quota: CheckQuota | null }> {
   await delay(500);
   const error = mockErrorParam();
-  if (error === "daily_limit" || error === "too_many_sections") {
+  const atStart = new URLSearchParams(window.location.search).get("at") === "start";
+  if (
+    error === "daily_limit" ||
+    error === "too_many_sections" ||
+    (error === "auth_not_configured" && atStart)
+  ) {
     throwApiError(mockApiError(error), "throw");
   }
   const before = await getCheckQuota();
@@ -987,6 +1112,10 @@ async function mockStartSession(
 }
 
 async function mockCheckSection(session: CheckSession, sectionId: string): Promise<Issue[]> {
+  // 응답을 기다리는 동안 503이 나도 "보낸 단원"이므로 보내는 순간 적는다.
+  if ((mockFailCount.get(`${session.checkId}:service_unavailable`) ?? 0) === 0) {
+    mockSentBefore503.add(`${session.checkId}:${sectionId}`);
+  }
   await delay(1000 + Math.random() * 1000);
   const index = session.outline.findIndex((item) => item.id === sectionId);
   const section = buildMockSections().find((s) => s.id === sectionId);
@@ -1000,7 +1129,12 @@ async function mockCheckSection(session: CheckSession, sectionId: string): Promi
     // 진행 화면이 안내를 먼저 보여 주므로 실제 checkSection처럼 바로 옮겨 가지 않는다.
     throwApiError(mockApiError(error), "throw");
   }
-  if (error && error !== "unauthorized" && (fail !== null ? Number(fail) : 2) === index + 1) {
+  if (
+    error &&
+    error !== "unauthorized" &&
+    !(error === "auth_not_configured" && params.get("at") === "start") &&
+    (fail !== null ? Number(fail) : 2) === index + 1
+  ) {
     // 404·409는 업로드 화면으로 돌아가 다시 시작(새 checkId)한 검사가 성공하는지 보려고 탭에서 한 번만 낸다.
     const once = error === "check_expired" || error === "check_not_found";
     // 몇 번까지 실패할지: 413·422·429는 늘, 503은 검사 하나에 &times=N번(기본 1), 502는 2번, 404·409는 1번
@@ -1020,6 +1154,21 @@ async function mockCheckSection(session: CheckSession, sectionId: string): Promi
     }
   }
 
+  // 503을 한 번 낸 뒤(이어서 검사하기) 처음 보내는 단원은 &resume502=N번 502를 받는다.
+  const resume502 = Number(params.get("resume502") ?? "0");
+  if (
+    error === "service_unavailable" &&
+    resume502 > 0 &&
+    (mockFailCount.get(`${session.checkId}:service_unavailable`) ?? 0) > 0 &&
+    !mockSentBefore503.has(`${session.checkId}:${sectionId}`)
+  ) {
+    const key = `${session.checkId}:resume502:${sectionId}`;
+    const firedSoFar = mockFailCount.get(key) ?? 0;
+    if (firedSoFar < resume502) {
+      mockFailCount.set(key, firedSoFar + 1);
+      throwApiError(mockApiError("claude_upstream_error"), "throw");
+    }
+  }
   // 주소에 ?fail=2가 있으면 2번째 단원을 실패시킨다.
   //   &reason=timeout|network|500|429  오류 종류 (기본 500)
   //   &times=N                         N번 실패한 뒤 성공 (기본 1: 자동 재시도로 살아남는다)
@@ -1036,6 +1185,22 @@ async function mockCheckSection(session: CheckSession, sectionId: string): Promi
 }
 
 const mockFailCount = new Map<string, number>();
+/** 503이 나기 전에 보낸 단원 (resume502 흉내에서 제외) */
+const mockSentBefore503 = new Set<string>();
+
+/**
+ * 결과 화면 주소의 ?saveFail=1 → 첫 저장만 실패(다시 저장하기는 성공), ?saveFail=always → 늘 실패.
+ * 실패 횟수는 탭 메모리에만 세므로 새로고침하면 다시 한 번 실패한다.
+ */
+function mockSaveShouldFail(): boolean {
+  const raw = new URLSearchParams(window.location.search).get("saveFail");
+  if (raw === null) return false;
+  if (raw === "always") return true;
+  const firedSoFar = mockFailCount.get("save") ?? 0;
+  if (firedSoFar >= (Number(raw) || 1)) return false;
+  mockFailCount.set("save", firedSoFar + 1);
+  return true;
+}
 
 const MOCK_FAIL_REASONS: Record<string, CheckErrorKind> = {
   timeout: "timeout",

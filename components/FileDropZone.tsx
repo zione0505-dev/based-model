@@ -1,31 +1,42 @@
 "use client";
 
 import { useId, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
+import { CircleCheck, TriangleAlert, Upload, X } from "lucide-react";
+import Spinner from "@/components/Spinner";
 
 interface FileDropZoneProps {
+  /** "정리본" | "강의록" */
   label: string;
   hint: string;
   /** input accept 값, 예: ".docx,.pdf,.txt" */
   accept: string;
   fileName: string | null;
-  /** 파일 아래 회색 상태 줄 (예: "읽는 중… 1/3") */
+  /** 파일 이름 아래 회색 상태 줄 (예: "읽는 중… 1/3", "3쪽 · 글자 읽음") */
   status?: string | null;
+  /** 읽는 중이면 상태 줄 앞에 스피너 */
+  busy?: boolean;
   /** 칸 바로 아래 빨간 오류 문구 */
   error?: string | null;
-  /** 준비 완료 표시 */
+  /** 준비 완료 표시 (실선 테두리 + ✓) */
   ready?: boolean;
   disabled?: boolean;
   onSelect: (file: File) => void;
-  /** 올린 파일 지우기. 파일이 있을 때만 버튼이 보인다. */
+  /** 올린 것 지우기. 올렸을 때만 버튼이 보인다. */
   onClear?: () => void;
 }
 
+/**
+ * 업로드 칸 (design.md 7절 "파일 칸").
+ * 처음: 점선 input 테두리 + 업로드 아이콘. 올리면: 실선 + success ✓ + 이름 + 상태 줄(body-sm).
+ * 오류: destructive 테두리 + 칸 바로 아래 ⚠ + 문구.
+ */
 export default function FileDropZone({
   label,
   hint,
   accept,
   fileName,
   status,
+  busy,
   error,
   ready,
   disabled,
@@ -62,24 +73,26 @@ export default function FileDropZone({
   }
 
   const borderClass = error
-    ? "border-danger"
+    ? "border-solid border-destructive"
     : dragging
-      ? "border-ink bg-surface-hover"
+      ? "border-dashed border-primary bg-muted"
       : ready
-        ? "border-ink"
-        : "border-line-strong hover:border-line-hover";
+        ? "border-solid border-success"
+        : fileName
+          ? "border-solid border-input"
+          : "border-dashed border-input hover:bg-muted";
 
   return (
     <div className="flex min-w-0 flex-1 flex-col gap-tight">
-      <span className="text-small font-semibold">
-        {label} <span className="font-normal text-subtle">(필수)</span>
+      <span className="text-label text-foreground">
+        {label} <span className="text-muted-foreground">(필수)</span>
       </span>
       {/* 지우기 버튼을 칸 안이 아닌 형제로 두어 버튼 안에 버튼이 들어가지 않게 한다. */}
       <div className="relative">
         <div
           role="button"
           tabIndex={disabled ? -1 : 0}
-          aria-label={`${label} 파일 고르기`}
+          aria-label={`${label} 고르기`}
           aria-describedby={error ? `${hintId} ${errorId}` : hintId}
           aria-disabled={disabled || undefined}
           onClick={openPicker}
@@ -87,51 +100,62 @@ export default function FileDropZone({
           onDragOver={handleDragOver}
           onDragLeave={() => setDragging(false)}
           onDrop={handleDrop}
-          className={`flex min-h-zone cursor-pointer flex-col items-center justify-center gap-tight rounded-card border-2 border-dashed px-zone-x py-stack text-center transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ink focus-visible:ring-offset-2 ${borderClass} ${disabled ? "cursor-not-allowed opacity-60" : ""}`}
+          className={`flex min-h-zone cursor-pointer flex-col items-center justify-center gap-tight rounded-lg border-2 bg-card px-zone-x py-stack text-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background ${borderClass} ${disabled ? "cursor-not-allowed bg-muted text-disabled-foreground" : ""}`}
         >
           {fileName ? (
-            <span className="w-full break-all text-small font-medium">{fileName}</span>
-          ) : (
-            <span className="break-keep text-small text-muted">
-              여기에 끌어다 놓거나 눌러서 고르세요
+            <span className="flex w-full items-center justify-center gap-tight">
+              {ready && (
+                <CircleCheck
+                  aria-hidden="true"
+                  strokeWidth={2}
+                  className="size-icon-md shrink-0 text-success"
+                />
+              )}
+              <span className="min-w-0 break-all text-label">{fileName}</span>
             </span>
+          ) : (
+            <>
+              <Upload aria-hidden="true" strokeWidth={2} className="size-icon-lg text-muted-foreground" />
+              <span className="break-keep text-body-sm text-muted-foreground">
+                여기에 끌어다 놓거나 눌러서 고르세요
+              </span>
+            </>
           )}
-          <span id={hintId} className="break-keep text-caption text-subtle">
-            {hint}
-          </span>
           {status && (
-            <span className="text-small text-muted" aria-live="polite">
+            <span
+              className="flex items-center gap-tight text-body-sm text-muted-foreground"
+              aria-live="polite"
+            >
+              {busy && <Spinner />}
+              {ready && <span className="sr-only">준비 완료: </span>}
               {status}
             </span>
           )}
+          <span id={hintId} className="break-keep text-caption text-muted-foreground">
+            {hint}
+          </span>
         </div>
         {fileName && onClear && (
           <button
             type="button"
             onClick={onClear}
             disabled={disabled}
-            aria-label={`${label} 파일 지우기`}
+            aria-label={`${label} 지우기`}
             title="지우기"
-            className="absolute right-icon-inset top-icon-inset flex size-icon-button items-center justify-center rounded-full text-faint transition-colors hover:bg-surface-hover hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-ink disabled:cursor-not-allowed disabled:opacity-50"
+            className="absolute right-tight top-tight flex size-icon-button items-center justify-center rounded-full text-muted-foreground transition-colors hover:not-disabled:bg-muted hover:not-disabled:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring disabled:cursor-not-allowed disabled:text-disabled-foreground"
           >
-            <svg
-              viewBox="0 0 24 24"
-              className="size-icon"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.75"
-              strokeLinecap="round"
-              aria-hidden="true"
-            >
-              <circle cx="12" cy="12" r="9" />
-              <path d="M9 9l6 6M15 9l-6 6" />
-            </svg>
+            <X aria-hidden="true" strokeWidth={2} className="size-icon-md" />
           </button>
         )}
       </div>
       {error && (
-        <p id={errorId} role="alert" className="break-keep text-small text-danger">
-          {error}
+        <p
+          id={errorId}
+          role="alert"
+          className="flex items-start gap-tight break-keep text-body-sm text-destructive"
+        >
+          <TriangleAlert aria-hidden="true" strokeWidth={2} className="mt-hair size-icon-sm shrink-0" />
+          <span>{error}</span>
         </p>
       )}
       <input
