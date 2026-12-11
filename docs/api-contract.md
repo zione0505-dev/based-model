@@ -18,8 +18,8 @@
 - **강의록 전송 범위**: 요청마다 강의록 **전체** 텍스트를 쪽 번호와 함께 보낸다. 관련 쪽만 보내면 정리본에 아예 없는 내용은 검색되지 않아 누락을 놓치기 때문이다.
   - 비용은 강의록 부분에 Claude API 프롬프트 캐싱을 적용해 줄인다. 캐시가 맞으려면 같은 검사 안의 모든 호출에서 강의록 텍스트가 완전히 같아야 한다.
   - 목차별 결과를 합칠 때 `sourcePage` + `concept`가 같은 이슈는 중복으로 보고 하나만 남긴다. `summary`는 중복을 지운 뒤 다시 센다.
-- **PDF/TXT 정리본**: 빈 줄을 기준으로 문단을 나눠 `p001`부터 매긴다. docx와 **같은 함수**에서 처리한다. Word로 출력할 때는 정리본 문단으로 새 docx를 만들고 거기에 메모를 단다.
-- **일부 목차 실패 시**: 브라우저가 자동 재시도를 **1번까지만** 한다. 성공한 목차 결과는 먼저 보여주고, 그래도 실패한 목차에만 "다시 검사" 버튼을 띄운다.
+- **PDF/TXT 정리본**: 빈 줄을 기준으로 문단을 나눠 `p001`부터 매긴다. docx와 **같은 함수**에서 처리한다. PDF 정리본은 쪽 경계에서 문단을 끊고(R-E-41), 번호 패턴 제목 줄(`isHeadingLine`, R-S-34)은 앞뒤를 끊어 독립 문단으로 만든다(R-E-48). Word로 출력할 때는 정리본 문단으로 새 docx를 만들고 거기에 메모를 단다.
+- **일부 목차 실패 시**: 성공한 목차 결과는 먼저 보여주고, 실패한 목차는 응답에 따라 그 목차만 다시 보내거나 멈춘다. 자세한 규칙은 아래 "재시도 규칙".
 - **추출·문단 ID 함수 담당**: `shared/`의 텍스트 추출·문단 ID 함수는 **A 강지원**이 만든다. C 이유경은 Word 출력에서 같은 함수를 쓴다.
 
 ## 로그인과 권한 — 담당 C
@@ -32,18 +32,20 @@
 - **코드 위치**: 로그인 로직은 `lib/auth/`(C), 로그인 화면은 `app/login/`(기능 C, 디자인 B)에 둔다.
 - **개발용 로그인 건너뛰기**: `NODE_ENV !== "production"`이고 `NEXT_PUBLIC_USE_MOCK === "1"`일 때만 proxy가 `/check`·`/results` 로그인 검사를 건너뛴다. 배포(`next build`/`next start`)에서는 mock 값이 들어가 있어도 항상 로그인을 검사한다.
 
-오류 응답은 공통으로 `{ "error": string }`이며 상태 코드는 4xx/5xx를 쓴다. `/api/check`는 여기에 `code`를 더해 `{ "error": string, "code": string }`으로 돌려준다(제안, 아래 "검사 흐름" 4절).
-
-오류 응답은 공통으로 `{ "error": string, "code": string }`이며 상태 코드는 4xx/5xx를 쓴다. 화면은 상태 코드와 `code`로 판단하고 `error`(사람이 읽는 설명)는 그대로 쓰지 않는다. 코드 목록은 아래 "검사 흐름과 오류 코드".
+오류 응답은 공통으로 `{ "error": string, "code": string }`이며 상태 코드는 4xx/5xx를 쓴다. `code`는 모두 소문자 snake_case다(`docs/specs/check-route.md` R-RT-31). 화면은 상태 코드와 `code`로 판단하고 `error`(사람이 읽는 설명)는 그대로 쓰지 않는다. 코드 목록은 아래 "검사 흐름과 오류 코드"(로그인·start·`verifyCheck`)와 "POST /api/check → 오류 응답"(검사 엔진).
 
 ---
 
-## 검사 흐름과 오류 코드 — 정리 C
+## 검사 흐름과 오류 코드
+
+화면(`app/check`)은 아래 순서를 그대로 따른다. 단계별 담당: 추출·단원 나누기·단원 검사 A, start·save·Word 출력 C, 화면 B.
 
 ### 전체 흐름
 
 ```
-① 파일 선택 → 텍스트 추출·목차 나누기                    브라우저 (shared/, A)
+① 파일 선택 → extractLecturePages(강의록) / extractNoteParagraphs(정리본)   브라우저 (shared/, A)
+   → splitSections(정리본 문단)                                          브라우저 (shared/, A)
+   ※ 추출과 splitSections가 모두 성공하고 단원이 1개 이상일 때만 ②로 간다
 ② POST /api/check/start { sectionCount }                C  ← 하루 횟수는 여기서만 1 차감
      → { checkId, remaining, limit }
 ③ 목차마다 POST /api/check { checkId, section, ... }     A  ← 서버: requireUser → verifyCheck → 검사
@@ -55,152 +57,28 @@
 ```
 
 - `checkId`는 ②에서 받은 값만 쓴다. 브라우저가 직접 만들지 않는다 (`lib/client/api.ts`의 `newCheckId()`는 ② 호출로 바꿔야 한다 — B).
-- ③에서 4xx(401 제외)가 나오면 재시도하지 않는다. `check_not_found`·`invalid_check_id`·`check_expired`면 ②부터 다시 시작한다(하루 횟수 1 차감).
+- start는 ①이 성공한 뒤에만 부른다. 추출 오류(`ExtractError`)가 나거나 `splitSections` 결과 단원이 0개이면(R-S-10) 부르지 않는다. 부르면 하루 횟수만 줄어든다.
+- ③의 실패 처리는 아래 "재시도 규칙"을 따른다.
 - 단원 하나당 `/api/check`는 **재시도 포함 최대 3번**이다. 4번째는 `429 section_retry_limit`. 그래서 브라우저 자동 재시도(1번) + "다시 검사" 버튼(1번)까지 쓸 수 있다.
 - `checkId`는 발급 후 **24시간** 동안만 쓸 수 있다. 지나면 `/api/check`가 `409 check_expired`를 돌려준다.
 - 원본 파일은 어느 단계에서도 서버로 보내지 않는다. ③에는 목차 단위 텍스트만, ⑥에는 200자 이내로 자른 인용만 간다.
 
-### 오류 코드
+### 재시도 규칙 (`POST /api/check`)
 
-body는 `{ "error": string, "code": string }`이다. 429 `daily_limit`만 `remaining`, `resetAt`이 더 붙는다.
+route는 재시도하지 않는다. 재시도는 브라우저가 상태 코드와 `code`를 보고 정한다(R-RT-10). 다시 보낼 때는 같은 `checkId`, 같은 body를 쓴다.
 
-| 상태 | `code` | API | 언제 | 화면 처리 |
-|---|---|---|---|---|
-| 401 | `unauthorized` | 모든 로그인 필수 API | 로그인 안 함·세션 만료 | 로그인 화면으로. 재시도하지 않는다 |
-| 500 | `auth_not_configured` | 모든 로그인 필수 API | 서버에 Supabase 환경변수 없음 | "잠시 뒤 다시" 안내 |
-| 413 | `payload_too_large` | save, rating, feedback | 요청 본문이 4MB(4 MiB)를 넘음 | 재시도하지 않음 (요청 만드는 코드 확인) |
-| 400 | `invalid_request` | save, rating, feedback | JSON이 아니거나 필드 형식이 틀림 (`error`에 어느 필드인지 적힌다) | 재시도하지 않음 (요청 만드는 코드 버그) |
-| 400 | `too_many_sections` | start | `sectionCount`가 1~30 정수가 아님 | 목차를 30개 이하로 (보통 `splitSections`가 이미 맞춘다) |
-| 429 | `daily_limit` | start | 오늘(한국 시간) 이미 5회 시작함 | `resetAt` 시각(다음 한국 자정)을 보여 준다. 재시도하지 않는다 |
-| 500 | `db_error` | start, check, save, rating, feedback | DB 오류 | 1번까지 재시도 |
-| 400 | `invalid_check_id` | check, save, rating, feedback | `checkId`가 start에서 받은 형식(UUID)이 아님 | 검사를 처음부터 다시 시작 |
-| 400 | `invalid_section` | check | `section.id`가 `s01` 형식이 아님 | 재시도하지 않음 (요청 만드는 코드 버그) |
-| 404 | `check_not_found` | check, save, rating, feedback | 없는 `checkId`이거나 남의 `checkId` (둘을 구분하지 않는다) | 검사를 처음부터 다시 시작 |
-| 409 | `check_expired` | check | `checkId`를 발급한 지 24시간이 지남 | 검사를 처음부터 다시 시작 |
-| 400 | `section_out_of_range` | check | 목차 번호가 start 때 등록한 `sectionCount`보다 큼 | 재시도하지 않음 |
-| 400 | `outline_mismatch` | check | `outline` 길이가 등록한 `sectionCount`와 다름 | 재시도하지 않음 |
-| 429 | `section_retry_limit` | check | 이 단원을 이미 3번 호출함 (재시도 포함) | 문구 "이 단원은 다시 검사할 수 있는 횟수를 다 썼어요. 나머지 단원 결과는 그대로 볼 수 있어요." 동작: 그 단원만 회색(검사 불가)으로 바꾸고 "다시 검사" 버튼을 숨긴다. 다른 단원은 계속 진행한다. 재시도하지 않는다 |
-
-- 400·404·409·429(check)는 `verifyCheck`가 돌려준다. 형식 오류·범위 밖·만료·없는 검사는 호출 횟수를 올리지 않고, 확인을 통과한 호출만 1번으로 센다(그 뒤 검사 엔진이 실패해도 센다).
-- 검사 엔진 자체의 오류(Claude 거절·시간 초과 등)와 그 `code`는 A가 정의한다 (`POST /api/check` 절).
-
-### 429 구분
-
-`429`는 아래 두 경우에만 나온다. 상태 코드만으로는 둘을 구분할 수 없으므로 화면은 **반드시 body의 `code`로 구분한다.** 둘 다 재시도하지 않는다.
-
-| `code` | 나오는 API | 언제 | 범위 | 화면 처리 |
-|---|---|---|---|---|
-| `daily_limit` | `POST /api/check/start`에서만 | 오늘(한국 시간) 이미 5회 시작함 | 새 검사 시작 전체 | `resetAt`(다음 한국 자정)을 보여 준다. body에 `remaining`, `resetAt`이 붙는다 |
-| `section_retry_limit` | `POST /api/check`에서만 | 그 단원을 재시도 포함 3번 넘게 호출함 | 그 단원 하나 (다른 단원은 계속) | 문구 "이 단원은 다시 검사할 수 있는 횟수를 다 썼어요. 나머지 단원 결과는 그대로 볼 수 있어요." 동작: 그 단원만 회색(검사 불가)으로 바꾸고 "다시 검사" 버튼을 숨긴다. 다른 단원은 계속 진행한다 |
-
-- Anthropic API가 돌려준 `429`는 그대로 내보내지 않는다. A가 정한 변환 규칙을 따른다(`docs/specs/check-route.md` R-RT-34: SDK 재시도 뒤에도 남은 429는 `502 claude_upstream_error`).
-
-## POST /api/check/start — 담당 C
-
-검사를 시작하고 `checkId`를 발급한다. 로그인 필수. 요청 타입 `CheckStartRequest`, 응답 타입 `CheckStartResponse` (`shared/types.ts`).
-
-요청
-```json
-{ "sectionCount": 12 }
-```
-응답 200
-```json
-{ "checkId": "6f1c…-uuid", "remaining": 3, "limit": 5 }
-```
-- `remaining`은 이번 발급까지 반영한 오늘 남은 횟수다. `unlimited_users`에 있는 사용자는 `remaining`과 `limit`이 `null`이다.
-
-응답 429
-```json
-{ "error": "오늘 검사 횟수(5회)를 모두 썼습니다.", "code": "daily_limit", "remaining": 0, "resetAt": "2026-12-10T15:00:00.000Z" }
-```
-- `resetAt`은 다음 한국 시간 자정(UTC로 표기)이다.
-
-동작
-- 순서: `requireUser` → `sectionCount` 확인(1~30 정수) → 로그인 사용자 세션(publishable key)으로 Postgres 함수 `start_check(p_section_count)` 한 번 호출.
-- `start_check()`가 오늘 횟수 세기와 `checks` 행 넣기를 한 트랜잭션에서 한다. 같은 사용자의 호출은 advisory lock으로 한 줄로 세우므로, 두 탭에서 동시에 눌러도 6회째가 들어가지 않는다.
-- `start_check()`는 `SECURITY DEFINER`이고 `authenticated`만 실행할 수 있다. 사용자·한도(5)·무제한 여부는 인자로 받지 않고 함수 안에서 `auth.uid()`와 `unlimited_users`로 정한다. 그래서 사용자가 브라우저에서 직접 불러도 자기 횟수만 줄어든다. `checks`에 행을 직접 넣거나 지울 수는 없다(권한).
-- 서버 전용 secret key(`sb_secret_…`)는 쓰지 않는다 (팀 규칙).
-
-## DB (Supabase) — 담당 C
-
-- 스키마: `supabase/migrations/20261210000000_checks_quota.sql`. Supabase 대시보드 → SQL Editor에서 한 번 실행한다.
-  - 그다음 `20261210010000_functions_search_path.sql`을 실행한다. `start_check`·`use_check_section`을 `search_path = ''`, 스키마를 붙인 이름(`public.`·`auth.`·`pg_catalog.`)으로 다시 만든다. 이미 실행한 파일은 고치지 않고 새 파일을 추가한다.
-  - `tests/db-functions.test.ts`가 두 파일을 PGlite에서 실행해 함수 동작과 search_path 고정을 확인한다 (운영 DB 접속 없음).
-- 표: `checks`, `issues`, `ratings`, `feedback`, `events`, `check_section_calls`, `unlimited_users`. 모두 RLS를 켠다.
-  - `checks`~`events`: `user_id = auth.uid()`인 행만 접근한다. `issues`·`ratings`·`feedback`·`events`·`check_section_calls`는 `(check_id, user_id)`로 `checks`를 참조해서 남의 검사에 행을 붙일 수 없다.
-  - `checks`·`check_section_calls`: 사용자는 읽기만 한다(`checks`는 `summary`·`saved_at` 수정 가능). 쓰기는 `start_check()`·`use_check_section()`만 한다.
-  - `unlimited_users`: 사용자는 읽기·쓰기 모두 못 한다. 팀원은 C가 SQL Editor에서 넣는다 (마이그레이션 파일 주석에 예시 SQL).
-- 함수: `start_check(p_section_count)` — 하루 5회 세기 + `checks` 넣기. `use_check_section(p_check_id, p_section_id, p_outline_length)` — 본인·24시간·범위 확인 + 단원 호출 수 기록(최대 3). 둘 다 `SECURITY DEFINER`, `authenticated`만 실행, 함수 안에서 `auth.uid()`만 쓴다.
-- `issues.source_quote`, `issues.target_text`는 200자(글자 단위, `char_length`) 제한이 걸려 있다. 서버에서 자를 때도 코드 포인트 단위(`Array.from(s).slice(0, 200).join("")`)로 자른다. JS의 `s.length`·`slice`는 이모지를 2자로 세어 DB와 어긋난다.
-- 서버 환경변수는 추가로 필요 없다. 지금까지의 `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`만 쓴다.
-
----
-
-## POST /api/check — 담당 A
-
-목차 하나를 동기 방식으로 검사한다. 요청 타입은 `CheckRequest`, 응답 타입은 `SectionCheckResult`이다.
-
-로그인 필수 API이며, 로그인하지 않으면 `401`을 돌려준다. 하루 검사 횟수는 `/api/check/start`에서 막는다(위의 "로그인과 권한" 참고). 이 API의 `429`는 `section_retry_limit`(단원당 재시도 포함 3회 초과)일 때만 쓰며, 재시도하면 안 되는 오류다. 근거(`docs/specs/check-route.md`): R-RT-05(`verifyCheck`의 `429 section_retry_limit` 응답을 바꾸지 않고 그대로 전달), R-RT-34(Anthropic API의 429·5xx는 SDK 재시도 뒤 `502 claude_upstream_error`로 변환). 429는 `code`로 구분한다(위의 "429 구분").
-
-핸들러 맨 앞(입력 검사·Claude 호출보다 먼저)에서 로그인과 `checkId`를 확인한다. `verifyCheck`는 C가 `lib/db/checks.ts`에 둔다.
-
-```ts
-const auth = await requireUser();                       // lib/auth/require-user
-if (!auth.ok) return auth.response;                     // 401 unauthorized
-const check = await verifyCheck(body.checkId, body.section.id, { auth, outlineLength: body.outline.length });
-if (!check.ok) return check.response;                   // 400·404·409·429·500 (아래 오류 코드 표)
-```
-
-요청
-```json
-{
-  "checkId": "c-20261209-ab12",
-  "section": { "id": "s01", "title": "심장 생리" },
-  "outline": [{ "id": "s01", "title": "심장 생리" }, { "id": "s02", "title": "혈압 조절" }],
-  "note": {
-    "fileName": "심장생리_정리.docx",
-    "format": "docx",
-    "paragraphs": [{ "id": "p014", "text": "심박출량은 심박수와 1회 박출량의 곱이다." }]
-  },
-  "lecture": {
-    "fileName": "심장생리_강의록.pdf",
-    "pages": [{ "page": 12, "text": "..." }]
-  }
-}
-```
-- `note.paragraphs`에는 그 목차에 속한 문단만 넣는다.
-- `lecture.pages`에는 강의록 전체 쪽을 넣는다. 같은 검사의 모든 호출에서 내용이 같아야 한다(프롬프트 캐싱).
-- `outline`에는 정리본의 전체 목차 `{ id, title }[]`를 문서 순서대로 넣는다. 같은 검사의 모든 호출에서 같아야 한다(프롬프트 캐싱).
-  검사 엔진은 이 목록을 보고 다른 목차에 해당하는 내용은 지적하지 않는다.
-- 같은 검사의 첫 호출은 단독으로 보내고, 응답을 받은 뒤 나머지를 최대 2개씩 동시에 보낸다(캐시를 먼저 만들기 위해).
-- `format`은 `"docx" | "pdf" | "txt"`이다.
-
-응답 (그 목차의 결과)
-```json
-{
-  "checkId": "c-20261209-ab12",
-  "sectionId": "s01",
-  "status": "done",
-  "summary": { "essential": 2, "supplement": 0, "optional": 0 },
-  "issues": [ /* Issue[] — id는 "s01-1" 형식 */ ]
-}
-```
-
-브라우저는 목차별 응답을 합쳐 `CheckResult`(`shared/mock-result.json` 형태)를 만든다. issues는 이어 붙인 뒤 `sourcePage` + `concept` 중복을 지우고, summary는 그 결과로 다시 센다.
-
-## 검사 흐름 (화면 B가 따라 할 순서)
-
-화면(`app/check`)은 아래 순서를 그대로 따른다. `checkId`는 `POST /api/check/start`가 발급한다.
-
-```
-파일 선택
- → extractLecturePages(강의록) / extractNoteParagraphs(정리본)   ← 브라우저
- → splitSections(정리본 문단)                                     ← 브라우저
- → POST /api/check/start { sectionCount }  → checkId               ← C
- → 단원마다 POST /api/check                                       ← A
- → 결과 합치기                                                    ← 브라우저
- → save (POST /api/save) / Word 출력(lib/export, 브라우저)          ← C
-```
+| 응답 | 브라우저 동작 |
+|---|---|
+| 5xx·504 (503 제외. 500 `internal_error`·`db_error`, 502 `claude_output_invalid`·`claude_truncated`·`claude_upstream_error`, 504 `claude_timeout`) | 그 단원만 자동으로 **1번** 다시 보낸다. 그래도 실패하면 그 단원에만 "다시 검사" 버튼을 띄운다. 다른 단원은 계속 진행한다 |
+| 503 `service_unavailable` | 자동 재시도하지 않는다. 그 단원과 **남은 단원을 보내지 않고 멈춘다**(다시 보내도 같은 실패가 반복되고 단원 호출 수만 쓴다, R-RT-33). 화면은 "이어서 검사" 버튼을 보여 주고, 누르면 같은 `checkId`로 끝나지 않은 단원부터 다시 보낸다(`checkId` 발급 24시간 안) |
+| 503 (`code` 없음) | `code`가 없는 503(배포 환경의 일시 오류 등)은 `service_unavailable`이 아니므로 5xx 규칙(그 단원 자동 1번)을 따른다. |
+| 500 `auth_not_configured` | 5xx 자동 1번 규칙의 예외. 500 `auth_not_configured`는 서버 설정 문제라 재시도하지 않는다(C 확정). |
+| 429 `section_retry_limit` | 그 단원만 검사 불가로 표시한다. 나머지 단원은 계속 진행한다(R-RT-05, 아래 "429 구분") |
+| 422 `claude_refused` | 재시도하지 않는다. 그 단원에 "이 단원은 검사할 수 없었어요."를 보여 준다 |
+| 404 `check_not_found`, 409 `check_expired`, 400 `invalid_check_id` | 이 `checkId`로는 더 보내지 않고 start(②)부터 다시 시작한다(하루 횟수 1 차감) |
+| 400 `images_not_allowed` | 재시도하지 않는다. 화면은 이미지를 보내지 않으므로 나오면 요청 만드는 코드의 버그다 |
+| 그 밖의 400(`invalid_request`, `invalid_section`, `section_out_of_range`, `outline_mismatch`), 413 | 재시도하지 않고 그 단원을 실패로 표시한다 |
+| 401 | 로그인 화면으로 보낸다. 재시도하지 않는다 |
 
 ### 1. 텍스트 추출 — `shared/extractPages.browser`
 
@@ -246,12 +124,10 @@ const { outline, sections } = splitSections(noteParagraphs);
 
 ### 3. 검사 시작 — `POST /api/check/start` (담당 C)
 
-세부 규격은 C가 정의한다. 지금 합의된 것만 적는다(`docs/plans/route.md` 3절).
-
-- 요청 `{ "sectionCount": number }`(= `sections.length`). 응답에서 `checkId`를 받는다. 응답 형태와 나머지 오류 코드는 [미정, C].
-- 로그인 필수. 사용자별 **하루 5회**(한국 시간 자정 기준). 횟수는 단원 호출 수가 아니라 이 발급 횟수로 센다. 하루 횟수를 넘으면 `429`로 거절한다(C 확정 대기).
-- `sectionCount`가 **30을 넘으면 거절**한다.
-- 같은 검사를 다시 시도할 때 횟수를 차감하지 않는지는 확인 중이다.
+- 1·2가 모두 성공한 뒤(추출 오류 없음, `sections`가 1개 이상)에만 부른다.
+- 요청 `{ "sectionCount": number }`(= `sections.length`). 받은 `checkId`를 모든 단원 호출과 save·rating·feedback에 쓴다.
+- 같은 `checkId`로 단원을 다시 보내면(재시도, "다시 검사", "이어서 검사") 하루 횟수를 빼지 않는다.
+- 응답 형태, 하루 5회 제한(`429 daily_limit`), `sectionCount` 1~30 검사는 아래 `POST /api/check/start` 절과 "오류 코드" 표를 따른다.
 
 ### 4. 단원 검사 — `POST /api/check`
 
@@ -286,24 +162,170 @@ const body: CheckRequest = {
 
 #### 오류 응답
 
-body는 `{ "error": string, "code": string }`이다(`code` 추가는 제안). 화면은 **상태 코드**로 판단하고, 같은 상태 안에서 원인을 나눌 때 `code`를 본다. `error`는 개발자용이라 화면에 그대로 쓰지 않는다. 확정 여부는 `docs/plans/route.md` 2절과 같다.
-
-| 상태 | 원인 (`code`) | 확정 여부 | 화면 처리 |
-|---|---|---|---|
-| 401 | 로그인 안 함 | 확정 | 로그인 화면으로 보낸다. 재시도하지 않는다. |
-| 400 | `CheckInputError` (`CHECK_INPUT_INVALID`) | 제안 | 요청을 만든 쪽 문제다. 재시도하지 않고 그 단원을 실패로 표시한다. |
-| 422 | `ClaudeRefusalError` (`CLAUDE_REFUSED`) | 제안 | 재시도하지 않는다. 그 단원에 "이 단원은 검사할 수 없었어요."를 보여 준다. |
-| 502 | `ClaudeOutputParseError` (`CLAUDE_OUTPUT_INVALID`) | 확정 | 그 단원만 재시도한다. |
-| 502 | `ClaudeTruncatedError` (`CLAUDE_TRUNCATED`) | 제안 | 그 단원만 재시도한다. |
-| 504 | `ClaudeTimeoutError` (`CLAUDE_TIMEOUT`, 240초 초과) | 제안 | 그 단원만 재시도한다. |
-| 그 밖의 5xx | 서버·설정 오류 등 (예: `CLAUDE_CONFIG_INVALID` → 500) | 제안 | 그 단원만 재시도한다. |
-
-- **재시도**: 5xx·504일 때 **그 단원만**, 자동으로 **1번까지** 다시 보낸다(같은 `checkId`, 같은 body). 그래도 실패하면 그 단원에만 "다시 검사" 버튼을 띄운다. 다른 단원은 계속 진행한다.
+상태 코드·`code`·화면 처리는 아래 `POST /api/check` 절의 "오류 응답" 표, 재시도는 위 "재시도 규칙"을 따른다.
 
 ### 5. 결과 합치기 → 저장·출력
 
 - 단원별 `SectionCheckResult`를 합쳐 `CheckResult`를 만든다. `issues`는 이어 붙인 뒤 `sourcePage` + `concept`가 같은 이슈를 하나만 남기고, `summary`는 그 결과로 다시 센다(위 `POST /api/check` 응답 설명과 같음).
 - 저장은 `POST /api/save`, Word 출력은 브라우저의 `lib/export`로 한다(둘 다 C 담당). 규칙은 아래 각 절을 따른다.
+
+### 오류 코드
+
+body는 `{ "error": string, "code": string }`이다. 429 `daily_limit`만 `remaining`, `resetAt`이 더 붙는다.
+
+| 상태 | `code` | API | 언제 | 화면 처리 |
+|---|---|---|---|---|
+| 401 | `unauthorized` | 모든 로그인 필수 API | 로그인 안 함·세션 만료 | 로그인 화면으로. 재시도하지 않는다 |
+| 500 | `auth_not_configured` | 모든 로그인 필수 API | 서버에 Supabase 환경변수 없음 | "잠시 뒤 다시" 안내 |
+| 413 | `payload_too_large` | save, rating, feedback | 요청 본문이 4MB(4 MiB)를 넘음 | 재시도하지 않음 (요청 만드는 코드 확인) |
+| 400 | `invalid_request` | save, rating, feedback | JSON이 아니거나 필드 형식이 틀림 (`error`에 어느 필드인지 적힌다) | 재시도하지 않음 (요청 만드는 코드 버그) |
+| 400 | `too_many_sections` | start | `sectionCount`가 1~30 정수가 아님 | 목차를 30개 이하로 (보통 `splitSections`가 이미 맞춘다) |
+| 429 | `daily_limit` | start | 오늘(한국 시간) 이미 5회 시작함 | `resetAt` 시각(다음 한국 자정)을 보여 준다. 재시도하지 않는다 |
+| 500 | `db_error` | start, check, save, rating, feedback | DB 오류 | 1번까지 재시도 |
+| 400 | `invalid_check_id` | check, save, rating, feedback | `checkId`가 start에서 받은 형식(UUID)이 아님 | 검사를 처음부터 다시 시작 |
+| 400 | `invalid_section` | check | `section.id`가 `s01` 형식이 아님 | 재시도하지 않음 (요청 만드는 코드 버그) |
+| 404 | `check_not_found` | check, save, rating, feedback | 없는 `checkId`이거나 남의 `checkId` (둘을 구분하지 않는다) | 검사를 처음부터 다시 시작 |
+| 409 | `check_expired` | check | `checkId`를 발급한 지 24시간이 지남 | 검사를 처음부터 다시 시작 |
+| 400 | `section_out_of_range` | check | 목차 번호가 start 때 등록한 `sectionCount`보다 큼 | 재시도하지 않음 |
+| 400 | `outline_mismatch` | check | `outline` 길이가 등록한 `sectionCount`와 다름 | 재시도하지 않음 |
+| 429 | `section_retry_limit` | check | 이 단원을 이미 3번 호출함 (재시도 포함) | 문구 "이 단원은 다시 검사할 수 있는 횟수를 다 썼어요. 나머지 단원 결과는 그대로 볼 수 있어요." 동작: 그 단원만 회색(검사 불가)으로 바꾸고 "다시 검사" 버튼을 숨긴다. 다른 단원은 계속 진행한다. 재시도하지 않는다 |
+
+- 400·404·409·429(check)는 `verifyCheck`가 돌려준다. 형식 오류·범위 밖·만료·없는 검사는 호출 횟수를 올리지 않고, 확인을 통과한 호출만 1번으로 센다(그 뒤 검사 엔진이 실패해도 센다).
+- 검사 엔진 자체의 오류(Claude 거절·시간 초과 등)와 그 `code`는 A가 정의한다 (`POST /api/check` 절의 "오류 응답").
+
+### 429 구분
+
+`429`는 아래 두 경우에만 나온다. 상태 코드만으로는 둘을 구분할 수 없으므로 화면은 **반드시 body의 `code`로 구분한다.** 둘 다 재시도하지 않는다.
+
+| `code` | 나오는 API | 언제 | 범위 | 화면 처리 |
+|---|---|---|---|---|
+| `daily_limit` | `POST /api/check/start`에서만 | 오늘(한국 시간) 이미 5회 시작함 | 새 검사 시작 전체 | `resetAt`(다음 한국 자정)을 보여 준다. body에 `remaining`, `resetAt`이 붙는다 |
+| `section_retry_limit` | `POST /api/check`에서만 | 그 단원을 재시도 포함 3번 넘게 호출함 | 그 단원 하나 (다른 단원은 계속) | 문구 "이 단원은 다시 검사할 수 있는 횟수를 다 썼어요. 나머지 단원 결과는 그대로 볼 수 있어요." 동작: 그 단원만 회색(검사 불가)으로 바꾸고 "다시 검사" 버튼을 숨긴다. 다른 단원은 계속 진행한다 |
+
+- Anthropic API가 돌려준 `429`는 그대로 내보내지 않는다. A가 정한 변환 규칙을 따른다(`docs/specs/check-route.md` R-RT-34: SDK 재시도 뒤에도 남은 429는 `502 claude_upstream_error`).
+
+## POST /api/check/start — 담당 C
+
+검사를 시작하고 `checkId`를 발급한다. 로그인 필수. 요청 타입 `CheckStartRequest`, 응답 타입 `CheckStartResponse` (`shared/types.ts`).
+
+요청
+```json
+{ "sectionCount": 12 }
+```
+응답 200
+```json
+{ "checkId": "6f1c2a9e-3b4d-4c5e-8f70-1a2b3c4d5e6f", "remaining": 3, "limit": 5 }
+```
+- `remaining`은 이번 발급까지 반영한 오늘 남은 횟수다. `unlimited_users`에 있는 사용자는 `remaining`과 `limit`이 `null`이다.
+
+응답 429
+```json
+{ "error": "오늘 검사 횟수(5회)를 모두 썼습니다.", "code": "daily_limit", "remaining": 0, "resetAt": "2026-12-10T15:00:00.000Z" }
+```
+- `resetAt`은 다음 한국 시간 자정(UTC로 표기)이다.
+
+동작
+- 순서: `requireUser` → `sectionCount` 확인(1~30 정수) → 로그인 사용자 세션(publishable key)으로 Postgres 함수 `start_check(p_section_count)` 한 번 호출.
+- `start_check()`가 오늘 횟수 세기와 `checks` 행 넣기를 한 트랜잭션에서 한다. 같은 사용자의 호출은 advisory lock으로 한 줄로 세우므로, 두 탭에서 동시에 눌러도 6회째가 들어가지 않는다.
+- `start_check()`는 `SECURITY DEFINER`이고 `authenticated`만 실행할 수 있다. 사용자·한도(5)·무제한 여부는 인자로 받지 않고 함수 안에서 `auth.uid()`와 `unlimited_users`로 정한다. 그래서 사용자가 브라우저에서 직접 불러도 자기 횟수만 줄어든다. `checks`에 행을 직접 넣거나 지울 수는 없다(권한).
+- 서버 전용 secret key(`sb_secret_…`)는 쓰지 않는다 (팀 규칙).
+
+## DB (Supabase) — 담당 C
+
+- 스키마: `supabase/migrations/20261210000000_checks_quota.sql`. Supabase 대시보드 → SQL Editor에서 한 번 실행한다.
+  - 그다음 `20261210010000_functions_search_path.sql`을 실행한다. `start_check`·`use_check_section`을 `search_path = ''`, 스키마를 붙인 이름(`public.`·`auth.`·`pg_catalog.`)으로 다시 만든다. 이미 실행한 파일은 고치지 않고 새 파일을 추가한다.
+  - `tests/db-functions.test.ts`가 두 파일을 PGlite에서 실행해 함수 동작과 search_path 고정을 확인한다 (운영 DB 접속 없음).
+- 표: `checks`, `issues`, `ratings`, `feedback`, `events`, `check_section_calls`, `unlimited_users`. 모두 RLS를 켠다.
+  - `checks`~`events`: `user_id = auth.uid()`인 행만 접근한다. `issues`·`ratings`·`feedback`·`events`·`check_section_calls`는 `(check_id, user_id)`로 `checks`를 참조해서 남의 검사에 행을 붙일 수 없다.
+  - `checks`·`check_section_calls`: 사용자는 읽기만 한다(`checks`는 `summary`·`saved_at` 수정 가능). 쓰기는 `start_check()`·`use_check_section()`만 한다.
+  - `unlimited_users`: 사용자는 읽기·쓰기 모두 못 한다. 팀원은 C가 SQL Editor에서 넣는다 (마이그레이션 파일 주석에 예시 SQL).
+- 함수: `start_check(p_section_count)` — 하루 5회 세기 + `checks` 넣기. `use_check_section(p_check_id, p_section_id, p_outline_length)` — 본인·24시간·범위 확인 + 단원 호출 수 기록(최대 3). 둘 다 `SECURITY DEFINER`, `authenticated`만 실행, 함수 안에서 `auth.uid()`만 쓴다.
+- `issues.source_quote`, `issues.target_text`는 200자(글자 단위, `char_length`) 제한이 걸려 있다. 서버에서 자를 때도 코드 포인트 단위(`Array.from(s).slice(0, 200).join("")`)로 자른다. JS의 `s.length`·`slice`는 이모지를 2자로 세어 DB와 어긋난다.
+- 서버 환경변수는 추가로 필요 없다. 지금까지의 `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`만 쓴다.
+
+---
+
+## POST /api/check — 담당 A
+
+목차 하나를 동기 방식으로 검사한다. 요청 타입은 `CheckRequest`, 응답 타입은 `SectionCheckResult`이다.
+
+로그인 필수 API이며, 로그인하지 않으면 `401`을 돌려준다. 하루 검사 횟수는 `/api/check/start`에서 막는다(위의 "로그인과 권한" 참고). 이 API의 `429`는 `section_retry_limit`(단원당 재시도 포함 3회 초과)일 때만 쓰며, 재시도하면 안 되는 오류다. 근거(`docs/specs/check-route.md`): R-RT-05(`verifyCheck`의 `429 section_retry_limit` 응답을 바꾸지 않고 그대로 전달), R-RT-34(Anthropic API의 429·5xx는 SDK 재시도 뒤 `502 claude_upstream_error`로 변환). 429는 `code`로 구분한다(위의 "429 구분").
+
+처리 순서(`docs/specs/check-route.md` R-RT-01~07): `requireUser` → body 읽기 → `verifyCheck` → 이미지 입력 확인 → 형식 검사(`parseCheckRequest`) → `checkSection`. 로그인과 `checkId` 확인은 입력 검사·Claude 호출보다 먼저 한다. `verifyCheck`는 C가 `lib/db/checks.ts`에 둔다.
+
+```ts
+const auth = await requireUser();                       // lib/auth/require-user
+if (!auth.ok) return auth.response;                     // 401 등 그대로 전달 (R-RT-02)
+// body가 JSON 객체가 아니면 verifyCheck 없이 400 invalid_request (R-RT-03)
+const check = await verifyCheck(body.checkId, body.section?.id, {
+  auth,
+  outlineLength: Array.isArray(body.outline) ? body.outline.length : undefined,
+});                                                     // 요청당 정확히 1번 (R-RT-04)
+if (!check.ok) return check.response;                   // 400·404·409·429·500 그대로 전달 (R-RT-05)
+```
+
+- `verifyCheck`를 통과하면 그 단원 호출 수가 1 올라간다. 그 뒤의 400·413·5xx도 단원당 3번에 센다(R-RT-06·11·36).
+
+요청
+```json
+{
+  "checkId": "6f1c2a9e-3b4d-4c5e-8f70-1a2b3c4d5e6f",
+  "section": { "id": "s01", "title": "심장 생리" },
+  "outline": [{ "id": "s01", "title": "심장 생리" }, { "id": "s02", "title": "혈압 조절" }],
+  "note": {
+    "fileName": "심장생리_정리.docx",
+    "format": "docx",
+    "paragraphs": [{ "id": "p014", "text": "심박출량은 심박수와 1회 박출량의 곱이다." }]
+  },
+  "lecture": {
+    "fileName": "심장생리_강의록.pdf",
+    "pages": [{ "page": 12, "text": "..." }]
+  }
+}
+```
+- `note.paragraphs`에는 그 목차에 속한 문단만 넣는다.
+- `lecture.pages`에는 강의록 전체 쪽을 넣는다. 같은 검사의 모든 호출에서 내용이 같아야 한다(프롬프트 캐싱).
+- `outline`에는 정리본의 전체 목차 `{ id, title }[]`를 문서 순서대로 넣는다. 같은 검사의 모든 호출에서 같아야 한다(프롬프트 캐싱).
+  검사 엔진은 이 목록을 보고 다른 목차에 해당하는 내용은 지적하지 않는다.
+- 같은 검사의 첫 호출은 단독으로 보내고, 응답을 받은 뒤 나머지를 최대 2개씩 동시에 보낸다(캐시를 먼저 만들기 위해).
+- `format`은 `"docx" | "pdf" | "txt"`이다.
+- `lecture.images`(선택): `{ page, mediaType: "image/jpeg", data }[]`(`data`는 base64). 서버는 환경 변수 `CHECK_VISION_ENABLED`가 정확히 `"true"`일 때만 받는다(R-RT-12).
+  - 기본은 꺼짐이다. 꺼짐에서 이미지가 1장 이상 오면 형식·크기를 보지 않고 400 `images_not_allowed`를 돌려준다(R-RT-11). `images: []`이나 키가 없으면 통과한다.
+  - 413 `payload_too_large`는 켜짐일 때만 해당한다(장당 300,000바이트, 합계 base64 3,500,000자 초과. R-RT-25·36). 형식이 틀리면 400 `invalid_request`다(R-RT-24).
+  - route 내부 확장. `shared/types.ts`에는 아직 없음(비전 보류 중, 1-b에서 추가 예정).
+  - 비전 입력은 평가에서 효과가 확인되지 않아 보류 중이다([docs/plans/vision.md 6절](plans/vision.md#6-결과와-결정-1-a-2026-12-10)). **화면은 이미지를 보내지 않는다.**
+
+응답 (그 목차의 결과)
+```json
+{
+  "checkId": "6f1c2a9e-3b4d-4c5e-8f70-1a2b3c4d5e6f",
+  "sectionId": "s01",
+  "status": "done",
+  "summary": { "essential": 2, "supplement": 0, "optional": 0 },
+  "issues": [ /* Issue[] — id는 "s01-1" 형식 */ ]
+}
+```
+
+브라우저는 목차별 응답을 합쳐 `CheckResult`(`shared/mock-result.json` 형태)를 만든다. issues는 이어 붙인 뒤 `sourcePage` + `concept` 중복을 지우고, summary는 그 결과로 다시 센다.
+
+### 오류 응답
+
+body는 `{ "error": string, "code": string }`이다. `code`는 모두 소문자 snake_case이고(R-RT-31), `error`는 고정 문장이라 화면 문구로 쓰지 않는다(R-RT-32). 401과 `verifyCheck` 오류(400 `invalid_check_id` 등, 404, 409, 429, 500 `db_error`)는 C의 응답을 바꾸지 않고 그대로 돌려준다(R-RT-02·05, 위 "오류 코드" 표). 그 밖에 이 API가 만드는 오류는 아래와 같다(`docs/specs/check-route.md` 6절).
+
+| 상태 | `code` | 언제 | 화면 처리 | 근거 |
+|---|---|---|---|---|
+| 400 | `invalid_request` | body가 JSON 객체가 아님, 형식 검사(`parseCheckRequest`) 실패 | 재시도하지 않고 그 단원을 실패로 표시 | R-RT-03·06 |
+| 400 | `images_not_allowed` | 이미지 입력 꺼짐(기본)인데 `lecture.images`가 1장 이상 | 재시도하지 않음 | R-RT-11·12 |
+| 413 | `payload_too_large` | 이미지 입력 켜짐에서 이미지 크기 한도 초과 | 재시도하지 않음 | R-RT-25·36 |
+| 422 | `claude_refused` | Claude가 검사를 거절함 | 재시도하지 않음. "이 단원은 검사할 수 없었어요." | R-RT-30 |
+| 502 | `claude_output_invalid` | 검사 결과를 읽지 못함 | 그 단원만 자동 1번 | R-RT-30 |
+| 502 | `claude_truncated` | 검사 결과가 너무 길어 잘림 | 그 단원만 자동 1번 | R-RT-30 |
+| 502 | `claude_upstream_error` | Anthropic API 오류(SDK 재시도 뒤에도 남은 429·5xx·529, 연결 오류 등) | 그 단원만 자동 1번 | R-RT-34 |
+| 503 | `service_unavailable` | API 키·모델 설정 오류, 크레딧 부족·키 인증 실패 | 자동 재시도 없음. 남은 단원도 멈추고 "이어서 검사" | R-RT-33 |
+| 504 | `claude_timeout` | 단원 검사가 240초(`SECTION_DEADLINE_MS`)를 넘김 | 그 단원만 자동 1번 | R-RT-30 |
+| 500 | `internal_error` | 위 어느 경우에도 맞지 않음(코드 버그 등) | 그 단원만 자동 1번 | R-RT-35 |
+
+- 재시도 동작은 위 "재시도 규칙"을 따른다.
 
 ## GET /api/check/[id] — MVP 미사용
 
@@ -387,7 +409,7 @@ body는 `{ "error": string, "code": string }`이다(`code` 추가는 제안). �
 
 ## POST /api/export — 담당 C · MVP 미사용
 
-MVP에서는 Word 출력을 브라우저(`lib/export`)에서 하므로 이 API를 쓰지 않는다. 시험 후 Storage 방식으로 바꿀 때 서버 출력용으로 쓴다 (형식 [미정]).
+MVP에서는 Word 출력을 브라우저(`lib/export`)에서 하므로 이 API를 쓰지 않는다. 시험 후 Storage 방식으로 바꿀 때 서버 출력용으로 쓴다. 형식은 그때 정한다.
 
 브라우저 출력 원칙: 기존 정리본 문장은 수정하지 않고, `targetParagraphId` 문단에 메모(comment)만 단다. 위의 `targetText` 확인 규칙을 따른다.
 
