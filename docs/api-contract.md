@@ -72,6 +72,7 @@ route는 재시도하지 않는다. 재시도는 브라우저가 상태 코드�
 | 5xx·504 (503 제외. 500 `internal_error`·`db_error`, 502 `claude_output_invalid`·`claude_truncated`·`claude_upstream_error`, 504 `claude_timeout`) | 그 단원만 자동으로 **1번** 다시 보낸다. 그래도 실패하면 그 단원에만 "다시 검사" 버튼을 띄운다. 다른 단원은 계속 진행한다 |
 | 503 `service_unavailable` | 자동 재시도하지 않는다. 그 단원과 **남은 단원을 보내지 않고 멈춘다**(다시 보내도 같은 실패가 반복되고 단원 호출 수만 쓴다, R-RT-33). 화면은 "이어서 검사" 버튼을 보여 주고, 누르면 같은 `checkId`로 끝나지 않은 단원부터 다시 보낸다(`checkId` 발급 24시간 안) |
 | 503 (`code` 없음) | `code`가 없는 503(배포 환경의 일시 오류 등)은 `service_unavailable`이 아니므로 5xx 규칙(그 단원 자동 1번)을 따른다. |
+| 500 `auth_not_configured` | 5xx 자동 1번 규칙의 예외. 500 `auth_not_configured`는 서버 설정 문제라 재시도하지 않는다(C 확정). |
 | 429 `section_retry_limit` | 그 단원만 검사 불가로 표시한다. 나머지 단원은 계속 진행한다(R-RT-05, 아래 "429 구분") |
 | 422 `claude_refused` | 재시도하지 않는다. 그 단원에 "이 단원은 검사할 수 없었어요."를 보여 준다 |
 | 404 `check_not_found`, 409 `check_expired`, 400 `invalid_check_id` | 이 `checkId`로는 더 보내지 않고 start(②)부터 다시 시작한다(하루 횟수 1 차감) |
