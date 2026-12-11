@@ -151,7 +151,13 @@ export function LoginForm({ next }: { next: string }) {
 
 /**
  * 6칸으로 보이는 코드 입력. 실제 입력은 input 하나라서 붙여넣기·문자 자동 채우기(one-time-code)가 그대로 된다.
- * 칸은 그림일 뿐이고(aria-hidden), 투명한 input이 칸 전체를 덮어 눌린 곳과 상관없이 입력을 받는다.
+ * 칸은 그림일 뿐이다(aria-hidden).
+ *
+ * 쌓는 순서: input(아래) → 6칸(위, pointer-events-none).
+ * - 누르기는 칸을 지나 아래 input에 닿으므로 어디를 눌러도 입력된다.
+ * - 칸이 위에 있으므로 브라우저 자동 채우기(:autofill)가 input 바탕을 칠해도 숫자가 가려지지 않는다.
+ * 숫자 색은 text-ink(#000)로 고정한다. 물려받는 body 색(--foreground)은 다크 모드에서 #ededed라
+ * 흰 칸(bg-surface) 위에서 숫자가 안 보였다.
  */
 function OtpInput({ value, onChange, disabled }: { value: string; onChange: (v: string) => void; disabled: boolean }) {
   const [focused, setFocused] = useState(false);
@@ -159,11 +165,12 @@ function OtpInput({ value, onChange, disabled }: { value: string; onChange: (v: 
 
   return (
     <div className="relative">
-      <div aria-hidden="true" className="grid grid-cols-6 gap-2">
+      <div aria-hidden="true" className="pointer-events-none relative z-10 grid grid-cols-6 gap-2">
         {Array.from({ length: OTP_LENGTH }, (_, i) => (
           <div
             key={i}
-            className={`flex h-14 items-center justify-center rounded-card border-2 text-title font-semibold tabular-nums ${
+            data-otp-slot={i}
+            className={`flex h-14 items-center justify-center rounded-card border-2 text-title font-semibold text-ink tabular-nums ${
               focused && i === active ? "border-ink" : "border-line-strong"
             } ${disabled ? "bg-surface-hover" : "bg-surface"}`}
           >
@@ -181,8 +188,8 @@ function OtpInput({ value, onChange, disabled }: { value: string; onChange: (v: 
         onChange={(e) => onChange(e.target.value)}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
-        // 숫자는 위 칸에 보이므로 input 글자·커서는 투명하게. 16px 이상이라 iOS가 확대하지 않는다.
-        className="absolute inset-0 h-full w-full bg-transparent text-body text-transparent caret-transparent outline-none selection:bg-transparent"
+        // 숫자는 위 칸에 그리므로 input 글자·커서는 투명하게. 16px 이상이라 iOS가 확대하지 않는다.
+        className="absolute inset-0 z-0 h-full w-full bg-transparent text-body text-transparent caret-transparent outline-none selection:bg-transparent"
       />
     </div>
   );
