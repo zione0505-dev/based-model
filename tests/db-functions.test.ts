@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { PGlite, type Transaction } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { truncateChars } from "../lib/db/request";
 
 const MIGRATIONS = join(__dirname, "..", "supabase", "migrations");
 const FIRST = readFileSync(join(MIGRATIONS, "20261210000000_checks_quota.sql"), "utf8");
@@ -248,5 +249,81 @@ describe("use_check_section", () => {
     await expect(
       asUser(null, (tx) => tx.query("select * from public.use_check_section($1, 's01')", [checkId])),
     ).rejects.toMatchObject({ code: "28000" });
+  });
+});
+
+describe("저장 API(/api/save·rating·feedback)가 쓰는 SQL이 RLS·제약 안에서 동작한다", () => {
+  let mine: string;
+  let others: string;
+
+  beforeAll(async () => {
+    mine = (await startCheck(TEAM, 2)).check_id!;
+    others = (await startCheck(BOB, 1)).check_id!;
+  });
+
+  const issueSql = `
+    insert into public.issues as t (check_id, user_id, issue_id, section, concept, category, reason, source_page,
+                                    source_quote, suggested_text, target_paragraph_id, target_text, accepted)
+    values ($1, $2, $3, '[예시]', '[예시]', 'essential', '[예시]', 1, $4, null, 'p001', $5, false)
+    on conflict (check_id, issue_id) do update
+      set source_quote = excluded.source_quote, target_text = excluded.target_text, accepted = excluded.accepted`;
+
+  it("이모지 200자(truncateChars 결과)는 char_length 200 제약을 통과하고, 201자는 막힌다", async () => {
+    const quote = truncateChars("😀".repeat(250));
+    await asUser(TEAM, (tx) => tx.query(issueSql, [mine, TEAM, "s01-1", quote, truncateChars("a" + "🩺".repeat(250))]));
+    const { rows } = await db.query<{ n: number; len: number }>(
+      "select char_length(source_quote) as n, octet_length(source_quote) as len from public.issues where check_id = $1",
+      [mine],
+    );
+    expect(rows).toEqual([{ n: 200, len: 800 }]);
+    await expect(
+      asUser(TEAM, (tx) => tx.query(issueSql, [mine, TEAM, "s01-2", "😀".repeat(201), "x"])),
+    ).rejects.toMatchObject({ code: "23514" });
+  });
+
+  it("같은 (check_id, issue_id)로 다시 넣으면 덮어쓰고, 오래된 issue_id는 지울 수 있다", async () => {
+    await asUser(TEAM, async (tx) => {
+      await tx.query(issueSql, [mine, TEAM, "s01-1", "바뀐 인용", "x"]);
+      await tx.query(issueSql, [mine, TEAM, "s02-1", "새 인용", "x"]);
+      await tx.query("delete from public.issues where check_id = $1 and issue_id = any($2)", [mine, ["s02-1"]]);
+      await tx.query("update public.checks set summary = $2, saved_at = now() where id = $1", [mine, { essential: 1 }]);
+    });
+    const { rows } = await db.query("select issue_id, source_quote from public.issues where check_id = $1", [mine]);
+    expect(rows).toEqual([{ issue_id: "s01-1", source_quote: "바뀐 인용" }]);
+    const saved = await db.query<{ saved: boolean }>("select saved_at is not null as saved from public.checks where id = $1", [mine]);
+    expect(saved.rows[0].saved).toBe(true);
+  });
+
+  it("남의 검사에는 issues·ratings·feedback을 붙일 수 없고, 남의 checks는 보이지 않는다", async () => {
+    await expect(asUser(TEAM, (tx) => tx.query(issueSql, [others, TEAM, "s01-1", "q", "x"]))).rejects.toMatchObject({
+      code: "23503",
+    });
+    await expect(asUser(TEAM, (tx) => tx.query(issueSql, [others, BOB, "s01-1", "q", "x"]))).rejects.toThrow(
+      /row-level security/,
+    );
+    await expect(
+      asUser(TEAM, (tx) =>
+        tx.query("insert into public.ratings (check_id, user_id, issue_id, rating) values ($1, $2, 's01-1', 'up')", [others, TEAM]),
+      ),
+    ).rejects.toMatchObject({ code: "23503" });
+    await expect(
+      asUser(TEAM, (tx) => tx.query("insert into public.feedback (check_id, user_id, message) values ($1, $2, 'x')", [others, TEAM])),
+    ).rejects.toMatchObject({ code: "23503" });
+    const seen = await asUser(TEAM, (tx) => tx.query("select id from public.checks where id = $1", [others]));
+    expect(seen.rows).toHaveLength(0);
+  });
+
+  it("ratings는 (user_id, check_id, issue_id) upsert로 덮어쓰고, feedback은 check_id 없이도 들어간다", async () => {
+    const rateSql = `insert into public.ratings (check_id, user_id, issue_id, rating, updated_at) values ($1, $2, 's01-1', $3, now())
+      on conflict (user_id, check_id, issue_id) do update set rating = excluded.rating, updated_at = excluded.updated_at`;
+    await asUser(TEAM, async (tx) => {
+      await tx.query(rateSql, [mine, TEAM, "up"]);
+      await tx.query(rateSql, [mine, TEAM, "down"]);
+      await tx.query("insert into public.feedback (check_id, user_id, message) values (null, $1, '좋아요')", [TEAM]);
+    });
+    const r = await db.query("select rating from public.ratings where check_id = $1", [mine]);
+    expect(r.rows).toEqual([{ rating: "down" }]);
+    const f = await db.query("select check_id from public.feedback where user_id = $1", [TEAM]);
+    expect(f.rows).toEqual([{ check_id: null }]);
   });
 });
