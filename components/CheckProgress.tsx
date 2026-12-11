@@ -2,6 +2,17 @@
 
 import { useEffect, useState } from "react";
 import {
+  Ban,
+  Check,
+  CircleDashed,
+  CirclePause,
+  CircleX,
+  RotateCcw,
+  type LucideIcon,
+} from "lucide-react";
+import AlertBanner from "@/components/AlertBanner";
+import Spinner from "@/components/Spinner";
+import {
   CHECK_NOT_FOUND_MSG,
   canRetryManually,
   type CheckErrorKind,
@@ -22,13 +33,15 @@ interface CheckProgressProps {
   sections: SectionInfo[];
   states: Record<string, SectionState>;
   onRetry: (sectionId: string) => void;
-  /** 업로드 화면으로 돌아가기 */
+  /** 404·409 뒤 업로드 화면으로 돌아가기 (올려 둔 정리본·강의록은 남긴다) */
   onBack: () => void;
+  /** "정리본·강의록 다시 올리기": 이 검사를 버리고 업로드 칸이 빈 처음 상태로 간다 */
+  onReset: () => void;
   /** 실패한 단원을 빼고 결과 보기 */
   onSkipFailed: () => void;
   /** 로그인이 끝나 검사를 멈췄을 때 true. 안내를 보이고 다른 버튼은 숨긴다. */
   authExpired?: boolean;
-  /** 안내 아래 "지금 로그인하기" 버튼 */
+  /** 안내 아래 "로그인하기" 버튼 */
   onLogin?: () => void;
   /**
    * 서비스를 쓸 수 없어(503) 검사를 모두 멈췄을 때 true.
@@ -48,24 +61,24 @@ interface CheckProgressProps {
   checkGone?: string | null;
 }
 
-// 사용자 탓이 아니라 지금 상황과 할 일을 알려 주는 투로 쓴다.
+// 무슨 일 + 어떻게 하면 되는지. 책임은 사용자가 아니라 서비스에게.
 const ERROR_MSG: Record<CheckErrorKind, string> = {
-  timeout: "검사가 오래 걸려 멈췄어요. 잠시 뒤 다시 검사해 주세요.",
-  network: "인터넷 연결이 끊긴 것 같아요. 연결을 확인하고 다시 검사해 주세요.",
-  server: "서버에 문제가 생겨 이 단원을 검사하지 못했어요. 다시 검사해 주세요.",
-  rateLimit: "지금 검사 요청이 많아요. 1분쯤 뒤에 다시 검사해 주세요.",
+  timeout: "검사가 오래 걸려 멈췄어요. 잠시 뒤 이 단원을 다시 검사해 주세요.",
+  network: "인터넷 연결이 끊긴 것 같아요. 연결을 살핀 뒤 이 단원을 다시 검사해 주세요.",
+  server: "서버에 문제가 생겨 이 단원을 검사하지 못했어요. 이 단원을 다시 검사해 주세요.",
+  rateLimit: "지금 검사 요청이 많아요. 1분쯤 뒤에 이 단원을 다시 검사해 주세요.",
   unauthorized: "로그인이 끝나 다시 로그인해야 해요.",
-  dailyLimit: "오늘 검사 횟수를 다 썼어요. 자정(한국 시간)에 다시 열려요.",
-  tooManySections: "목차가 너무 많아요(최대 30개). 정리본을 나눠서 올려 주세요.",
+  dailyLimit: "오늘 검사 횟수를 다 썼어요. 한국 시간 자정에 다시 검사할 수 있어요.",
+  tooManySections: "단원이 너무 많아요(최대 30개). 정리본을 나눠서 올려 주세요.",
   tooLarge: "이 단원이 너무 길어서 검사할 수 없어요.",
-  unavailable: "서비스를 잠시 쓸 수 없어요.",
+  unavailable: "서비스를 잠시 쓸 수 없어요",
   retryLimit:
     "이 단원은 다시 검사할 수 있는 횟수를 다 썼어요. 나머지 단원 결과는 그대로 볼 수 있어요.",
-  upstream: "잠시 문제가 생겼어요. 다시 검사해 주세요.",
+  upstream: "잠시 문제가 생겼어요. 이 단원을 다시 검사해 주세요.",
   refused: "이 단원은 검사할 수 없었어요.",
   badRequest: "이 단원을 검사하지 못했어요.",
   checkGone: CHECK_NOT_FOUND_MSG,
-  other: "이 단원을 검사하지 못했어요. 다시 검사해 주세요.",
+  other: "이 단원을 검사하지 못했어요. 이 단원을 다시 검사해 주세요.",
 };
 
 export const AUTH_EXPIRED_MSG =
@@ -76,6 +89,7 @@ export default function CheckProgress({
   states,
   onRetry,
   onBack,
+  onReset,
   onSkipFailed,
   authExpired = false,
   onLogin,
@@ -98,69 +112,48 @@ export default function CheckProgress({
     else if (kind === "failed") failedCount++;
     else if (kind === "blocked") blockedCount++;
   }
-  // 끝난 단원 = 성공 + 실패 + 검사 불가. 진행 막대는 이 수로만 채운다.
+  // 끝난 단원 = 성공 + 실패 + 검사 불가. 진행 표시줄은 이 수로만 채운다.
   const notChecked = failedCount + blockedCount;
   const finished = doneCount + notChecked;
   const allFinished = finished === total;
   const percent = total === 0 ? 0 : (finished / total) * 100;
 
+  // 진행 중 = 지금 하는 일 + 어디까지 (+ 예상 시간)
   let headline: string;
-  if (!allFinished) headline = `${finished}/${total} 단원 검사 중`;
-  else if (notChecked === 0) headline = `${total}/${total} 단원 검사 완료`;
+  if (!allFinished) headline = `${finished}/${total} 단원 검사 중 · 단원당 1분쯤 걸려요`;
+  else if (notChecked === 0) headline = `${total}/${total} 단원 검사를 마쳤어요`;
   else headline = `${total}개 중 ${notChecked}개 단원을 검사하지 못했어요`;
   if (stopped) headline = `${finished}/${total} 단원에서 검사를 멈췄어요`;
 
   return (
-    <div className="flex flex-col gap-section">
+    <div className="flex w-full max-w-content flex-col gap-section lg:gap-section-lg">
       <header className="flex flex-col gap-stack">
-        <h1 className="break-keep text-title font-bold tracking-tight sm:text-title-lg">
-          검사 진행
-        </h1>
-        <div className="flex flex-col gap-tight">
-          <p aria-live="polite" className="break-keep text-body font-semibold">
-            {headline}
-          </p>
-          <div
-            role="progressbar"
-            aria-label="끝난 단원 수"
-            aria-valuemin={0}
-            aria-valuemax={total}
-            aria-valuenow={finished}
-            aria-valuetext={`${total}개 중 ${finished}개 끝남`}
-            className="h-progress w-full overflow-hidden rounded-full bg-line"
-          >
-            <div
-              className="h-full rounded-full bg-ink transition-[width] duration-300"
-              style={{ width: `${percent}%` }}
-            />
-          </div>
-        </div>
+        <h1 className="break-keep text-heading-1 lg:text-heading-1-lg">검사 진행</h1>
+
+        {/* 지금 상태 알림 띠 (화면 위쪽) */}
         {authExpired && (
-          <div className="flex flex-col gap-item rounded-card border border-danger p-stack">
-            <p role="alert" className="break-keep text-small text-danger">
-              {AUTH_EXPIRED_MSG}
-            </p>
-            {onLogin && (
-              <button type="button" onClick={onLogin} className="btn-small self-start">
-                지금 로그인하기
-              </button>
-            )}
-          </div>
+          <AlertBanner
+            title={AUTH_EXPIRED_MSG}
+            action={
+              onLogin && (
+                <button type="button" onClick={onLogin} className="btn-small">
+                  로그인하기
+                </button>
+              )
+            }
+          />
         )}
         {gone && !authExpired && (
-          <div className="flex flex-col gap-item rounded-card border border-danger p-stack">
-            <div className="flex flex-col gap-tight">
-              <p role="alert" className="break-keep text-small text-danger">
-                {checkGone}
-              </p>
-              <p className="break-keep text-small text-muted">
-                올려 둔 파일은 그대로 있어요. 새로 검사하면 오늘 검사 횟수 1회가 쓰여요.
-              </p>
-            </div>
-            <button type="button" onClick={onBack} className="btn-small self-start">
-              업로드 화면으로 돌아가기
-            </button>
-          </div>
+          <AlertBanner
+            title={checkGone}
+            action={
+              <button type="button" onClick={onBack} className="btn-small">
+                업로드 화면으로 돌아가기
+              </button>
+            }
+          >
+            올려 둔 정리본과 강의록은 그대로 있어요. 새로 검사하면 오늘 검사 횟수 1회가 쓰여요.
+          </AlertBanner>
         )}
         {serviceDown && !authExpired && !gone && (
           <ServiceDownNotice
@@ -171,29 +164,50 @@ export default function CheckProgress({
             blockedUntil={resumeBlockedUntil}
           />
         )}
+
+        <div className="flex flex-col gap-tight">
+          <p aria-live="polite" className="flex items-center gap-tight break-keep text-body font-semibold">
+            {!allFinished && !stopped && <Spinner className="size-icon-md text-muted-foreground" />}
+            {headline}
+          </p>
+          <div
+            role="progressbar"
+            aria-label="끝난 단원 수"
+            aria-valuemin={0}
+            aria-valuemax={total}
+            aria-valuenow={finished}
+            aria-valuetext={`${total}개 중 ${finished}개 끝남`}
+            className="h-progress w-full overflow-hidden rounded-full bg-muted"
+          >
+            <div
+              className="h-full rounded-full bg-primary transition-[width] duration-300"
+              style={{ width: `${percent}%` }}
+            />
+          </div>
+        </div>
       </header>
 
-      <ol className="flex flex-col rounded-card border border-line">
+      <ol className="flex flex-col rounded-lg border border-border bg-card">
         {sections.map((section, index) => {
           const state = states[section.sectionId] ?? { kind: "waiting" };
           return (
             <li
               key={section.sectionId}
-              className={`flex flex-col gap-tight p-stack ${index > 0 ? "border-t border-line" : ""}`}
+              className={`flex flex-col gap-tight p-stack lg:px-block ${index > 0 ? "border-t border-border" : ""}`}
             >
               <div className="flex items-start justify-between gap-item">
                 <span className="min-w-0 break-keep text-body wrap-anywhere">
-                  <span className="text-subtle">{index + 1}. </span>
+                  <span className="text-muted-foreground">{index + 1}. </span>
                   {section.title}
                 </span>
                 <StatusLabel state={state} />
               </div>
               {state.kind === "blocked" && (
-                <p className="break-keep text-small text-muted">{ERROR_MSG.retryLimit}</p>
+                <p className="break-keep text-body-sm text-muted-foreground">{ERROR_MSG.retryLimit}</p>
               )}
               {state.kind === "failed" && !stopped && (
                 <div className="flex flex-col gap-tight sm:flex-row sm:items-center sm:justify-between sm:gap-item">
-                  <p role="alert" className="break-keep text-small text-danger">
+                  <p role="alert" className="break-keep text-body-sm text-destructive">
                     {ERROR_MSG[state.errorKind]}
                   </p>
                   {canRetryManually(state.errorKind) && (
@@ -202,7 +216,8 @@ export default function CheckProgress({
                       onClick={() => onRetry(section.sectionId)}
                       className="btn-small self-start sm:self-auto"
                     >
-                      이 단원 다시 검사
+                      <RotateCcw aria-hidden="true" strokeWidth={2} className="size-icon-sm" />
+                      이 단원 다시 검사하기
                     </button>
                   )}
                 </div>
@@ -212,7 +227,7 @@ export default function CheckProgress({
         })}
       </ol>
 
-      {/* 404·409는 안내 상자의 "업로드 화면으로 돌아가기"만 둔다(같은 일을 하는 버튼이 두 개가 되지 않게) */}
+      {/* 404·409는 알림 띠의 "업로드 화면으로 돌아가기"만 둔다(같은 일을 하는 버튼이 두 개가 되지 않게) */}
       {!authExpired && !gone && (
         <div className="flex flex-col gap-item sm:flex-row">
           {allFinished && failedCount > 0 && doneCount > 0 && !serviceDown && (
@@ -220,8 +235,8 @@ export default function CheckProgress({
               실패한 단원 빼고 결과 보기
             </button>
           )}
-          <button type="button" onClick={onBack} className="btn-secondary">
-            파일 다시 고르기
+          <button type="button" onClick={onReset} className="btn-secondary">
+            정리본·강의록 다시 올리기
           </button>
         </div>
       )}
@@ -229,30 +244,38 @@ export default function CheckProgress({
   );
 }
 
+/** 단원 상태: 색 + 아이콘 + 문구 (색만으로 알리지 않는다) */
+const STATUS_VIEW: Record<
+  Exclude<SectionState["kind"], "running">,
+  { label: string; Icon: LucideIcon; tone: string }
+> = {
+  waiting: { label: "대기", Icon: CircleDashed, tone: "text-muted-foreground" },
+  stopped: { label: "중단", Icon: CirclePause, tone: "text-muted-foreground" },
+  done: { label: "완료", Icon: Check, tone: "text-success" },
+  failed: { label: "실패", Icon: CircleX, tone: "text-destructive" },
+  blocked: { label: "검사 불가", Icon: Ban, tone: "text-muted-foreground" },
+};
+
 function StatusLabel({ state }: { state: SectionState }) {
-  switch (state.kind) {
-    case "waiting":
-      return <span className="shrink-0 text-small text-subtle">대기</span>;
-    case "running":
-      return <span className="shrink-0 text-small text-muted">검사 중…</span>;
-    case "stopped":
-      return <span className="shrink-0 text-small text-subtle">중단</span>;
-    case "done":
-      return (
-        <span className="shrink-0 text-small font-semibold text-ink">
-          <span aria-hidden="true">✓</span>
-          <span className="sr-only">완료</span>
-        </span>
-      );
-    case "failed":
-      return <span className="shrink-0 text-small font-semibold text-danger">실패</span>;
-    case "blocked":
-      return <span className="shrink-0 text-small text-subtle">검사 불가</span>;
+  if (state.kind === "running") {
+    return (
+      <span className="flex shrink-0 items-center gap-tight text-label text-muted-foreground">
+        <Spinner />
+        검사 중
+      </span>
+    );
   }
+  const { label, Icon, tone } = STATUS_VIEW[state.kind];
+  return (
+    <span className={`flex shrink-0 items-center gap-tight text-label ${tone}`}>
+      <Icon aria-hidden="true" strokeWidth={2} className="size-icon-sm" />
+      {label}
+    </span>
+  );
 }
 
 /**
- * 503으로 멈췄을 때의 안내와 "이어서 검사하기" 버튼.
+ * 503으로 멈췄을 때의 알림 띠와 "이어서 검사하기" 버튼.
  * 같은 checkId로 이어서 보내므로 검사 시작(/api/check/start)을 다시 부르지 않는다 → 오늘 횟수는 그대로.
  * 확인한 첫 단원도 503이면 1분 동안 버튼을 막고 남은 시간을 보여 준다.
  */
@@ -280,30 +303,33 @@ function ServiceDownNotice({
 
   const secondsLeft = waiting ? Math.ceil((blockedUntil - now) / 1000) : 0;
   let label = "이어서 검사하기";
-  if (resuming) label = "확인하는 중…";
+  if (resuming) label = "이어서 검사하는 중…";
   else if (waiting) label = `이어서 검사하기 (${secondsLeft}초 뒤)`;
 
   return (
-    <div className="flex flex-col gap-item rounded-card border border-danger p-stack">
-      <div className="flex flex-col gap-tight">
-        <p role="alert" className="break-keep text-small text-danger">
-          {ERROR_MSG.unavailable}
-        </p>
-        <p className="break-keep text-small text-muted">
-          잠시 뒤 &lsquo;이어서 검사하기&rsquo;를 누르면 멈춘 단원부터 이어서 해요. (오늘 검사
-          횟수는 더 빠지지 않아요. 24시간 안에 이어서 해 주세요)
-        </p>
-      </div>
-      {onResume && (
-        <button
-          type="button"
-          onClick={onResume}
-          disabled={resuming || waiting}
-          className="btn-small self-start"
-        >
-          {label}
-        </button>
-      )}
-    </div>
+    <AlertBanner
+      title={ERROR_MSG.unavailable}
+      action={
+        onResume && (
+          <button
+            type="button"
+            onClick={onResume}
+            disabled={resuming || waiting}
+            aria-busy={resuming || undefined}
+            className="btn-small"
+          >
+            {resuming ? (
+              <Spinner />
+            ) : (
+              <RotateCcw aria-hidden="true" strokeWidth={2} className="size-icon-sm" />
+            )}
+            {label}
+          </button>
+        )
+      }
+    >
+      잠시 뒤 &lsquo;이어서 검사하기&rsquo;를 누르면 멈춘 단원부터 이어서 해요. (오늘 검사 횟수는 더
+      빠지지 않아요. 24시간 안에 이어서 해 주세요)
+    </AlertBanner>
   );
 }

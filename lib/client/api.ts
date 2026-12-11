@@ -37,10 +37,10 @@ const FAKE_SAVE_APIS = USE_MOCK || !SAVE_APIS_READY;
 
 /** 계약 문서의 ExtractError.code별 안내 문구 */
 const EXTRACT_ERROR_MSG: Record<string, string> = {
-  UNSUPPORTED_FORMAT: "강의록은 PDF, 정리본은 Word(docx)·PDF·TXT 파일만 올릴 수 있어요.",
-  SCANNED_PDF: "글자를 읽을 수 없는 PDF예요. 스캔본이라면 글자 인식(OCR)을 거친 파일을 올려 주세요.",
+  UNSUPPORTED_FORMAT: "읽을 수 없는 형식이에요. 강의록은 PDF로, 정리본은 Word(docx)·PDF·TXT로 올려 주세요.",
+  SCANNED_PDF: "글자를 읽을 수 없는 스캔본이에요. 글자가 선택되는 PDF(글자 인식을 거친 PDF)로 올려 주세요.",
   ENCRYPTED_PDF: "암호가 걸린 PDF예요. 암호를 해제한 뒤 다시 올려 주세요.",
-  CORRUPT_FILE: "파일을 열 수 없어요. 파일이 손상되지 않았는지 확인해 주세요.",
+  CORRUPT_FILE: "문서를 열지 못했어요. 손상되지 않았는지 살펴본 뒤 다시 올려 주세요.",
 };
 
 function loadExtractor() {
@@ -83,7 +83,7 @@ export async function extractPages(
     if (error instanceof ExtractError && error.code === "SCANNED_PDF") {
       return { pages: [], numPages: 0, emptyPages: [], isScanned: true, totalChars: 0 };
     }
-    throw await extractFailure(error, "이 파일은 읽어 오지 못했어요. 다른 파일로 한 번 더 올려 주시겠어요?");
+    throw await extractFailure(error, "이 강의록을 읽어 오지 못했어요. 다른 강의록 PDF로 다시 올려 주세요.");
   }
 }
 
@@ -213,14 +213,19 @@ function mockQuotaSeed(): string | null {
 function rememberQuota(quota: CheckQuota | null): void {
   if (quota) {
     writeStorage(QUOTA_KEY, USE_MOCK ? { ...quota, mockSeed: mockQuotaSeed() } : quota);
-    return;
+  } else {
+    try {
+      sessionStorage.removeItem(QUOTA_KEY);
+    } catch {
+      // 저장소를 못 쓰는 환경이면 지울 것도 없다.
+    }
   }
-  try {
-    sessionStorage.removeItem(QUOTA_KEY);
-  } catch {
-    // 저장소를 못 쓰는 환경이면 지울 것도 없다.
-  }
+  // 헤더의 "오늘 남은 검사" 칩 등 같은 탭의 다른 자리도 새 값을 읽게 알린다.
+  window.dispatchEvent(new Event(QUOTA_CHANGED_EVENT));
 }
+
+/** 남은 검사 횟수가 바뀌었을 때 window에 보내는 이벤트 이름 (useCheckQuota가 듣는다) */
+export const QUOTA_CHANGED_EVENT = "based-model:quota-changed";
 
 /**
  * mock에서 안내 문구 자리를 미리 보기 위한 값: ?quotaNotice=daily|sections.
@@ -360,7 +365,7 @@ function errorFromResponse(status: number, data: unknown): CheckError {
   if (code === "too_many_sections") {
     return new CheckError(
       "tooManySections",
-      `목차가 너무 많아요(최대 ${MAX_SECTIONS}개). 정리본을 나눠서 올려 주세요.`,
+      `단원이 너무 많아요(최대 ${MAX_SECTIONS}개). 정리본을 나눠서 올려 주세요.`,
       extra,
     );
   }
@@ -511,7 +516,7 @@ async function realStartSession(
   if (sections.length === 0 || !paragraphs.some((p) => p.text.trim() !== "")) {
     throw new CheckError(
       "other",
-      "정리본에서 글자를 찾지 못했어요. 글자가 들어 있는 파일로 올려 주시겠어요?",
+      "정리본에서 글자를 찾지 못했어요. 글자가 들어 있는 정리본으로 다시 올려 주세요.",
     );
   }
   // checkId는 서버가 발급한 값만 쓴다. 하루 횟수도 여기서 1 줄어든다.
@@ -550,7 +555,7 @@ async function readNote(
   } catch (error) {
     throw await extractFailure(
       error,
-      "정리본을 읽어 오지 못했어요. 다른 파일로 한 번 더 올려 주시겠어요?",
+      "정리본을 읽어 오지 못했어요. 다른 정리본으로 다시 올려 주세요.",
     );
   }
 }
@@ -690,7 +695,7 @@ export async function exportWord(
     return { ...(await buildWordInBrowser(summaryFile, picked)), fileName };
   } catch (error) {
     if (error instanceof CheckError) throw error;
-    throw new CheckError("other", "Word 파일을 만들지 못했어요. 잠시 뒤 다시 눌러 주세요.");
+    throw new CheckError("other", "메모 달린 Word를 만들지 못했어요. 잠시 뒤 Word 받기를 다시 눌러 주세요.");
   }
 }
 
@@ -802,6 +807,31 @@ export interface SavedLecture {
   totalChars: number;
 }
 
+const RESET_KEY = "based-model:reset";
+
+/**
+ * "다른 정리본 검사하기"·"정리본·강의록 다시 올리기": 이전 검사 정보를 모두 지운다.
+ * 이 탭 메모리의 검사(checkId·원본 정리본)와 sessionStorage의 결과·강의록 글자·평가를 지우고,
+ * 초기화 번호(getResetMarker)를 새로 적는다. 화면은 이 번호가 바뀐 것을 보고 이미 그려 둔 이전 상태를 비운다
+ * (뒤로 가기 캐시나 router가 보존한 화면도). 오늘 남은 검사 횟수는 이전 검사 정보가 아니므로 남긴다.
+ */
+export function resetCheckSession(): void {
+  current = null;
+  for (const key of [RESULT_KEY, LECTURE_KEY, RATINGS_KEY]) {
+    try {
+      sessionStorage.removeItem(key);
+    } catch {
+      // 저장소를 못 쓰는 환경이면 지울 것도 없다.
+    }
+  }
+  writeStorage(RESET_KEY, `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+}
+
+/** 마지막 초기화 번호. 한 번도 초기화하지 않았으면 null */
+export function getResetMarker(): string | null {
+  return readStorage<string>(RESET_KEY);
+}
+
 function readStorage<T>(key: string): T | null {
   try {
     const raw = sessionStorage.getItem(key);
@@ -826,6 +856,8 @@ export interface SavedCheck {
   result: CheckResult;
   /** 검사하지 못해 결과에서 빠진 단원 제목 */
   failedSections: string[];
+  /** 이 검사의 전체 단원 수 (요약 카드 "검사한 단원 n/n"). 예전 저장값·예시에는 없을 수 있다 */
+  totalSections?: number;
 }
 
 export function saveCheckResult(saved: SavedCheck): boolean {

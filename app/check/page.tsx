@@ -1,9 +1,13 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import { FileSearch } from "lucide-react";
+import AlertBanner from "@/components/AlertBanner";
+import AppShell from "@/components/AppShell";
 import FileDropZone from "@/components/FileDropZone";
-import { QuotaNotice, RemainingChecks, useCheckQuota } from "@/components/QuotaNotice";
+import Spinner from "@/components/Spinner";
+import { QuotaNotice, useCheckQuota } from "@/components/QuotaNotice";
 import CheckProgress, {
   AUTH_EXPIRED_MSG,
   type SectionState,
@@ -13,10 +17,12 @@ import {
   clearLecture as clearSavedLecture,
   errorKindOf,
   extractPages,
+  getResetMarker,
   goToLogin,
   isLoggedIn,
   isRetryable,
   loadLecture,
+  resetCheckSession,
   saveCheckResult,
   saveLecture,
   startCheck,
@@ -43,16 +49,16 @@ const RESUME_COOLDOWN_MS = 60_000;
 /** 401 안내를 읽을 시간을 두고 로그인 화면으로 옮겨 간다. */
 const LOGIN_REDIRECT_DELAY_MS = 2500;
 
-// 사용자 탓이 아니라 서비스가 아직 받을 수 있는 범위를 알려 주는 투로 쓴다.
+// 무슨 일 + 왜 + 어떻게. 사용자 탓이 아니라 서비스가 받을 수 있는 범위를 알려 주는 투로 쓴다.
 const MSG = {
   summaryFormat:
-    "정리본은 지금 Word·PDF·TXT 파일만 읽을 수 있어요. 이 형식으로 저장한 파일을 올려 주시겠어요?",
-  lectureFormat:
-    "강의록은 지금 PDF 파일만 읽을 수 있어요. PDF로 저장한 파일을 올려 주시겠어요?",
-  tooBig: `정리본은 지금 ${SUMMARY_MAX_MB}MB까지 검사할 수 있어요. 그림을 빼거나 나눠서 저장한 파일로 올려 주시겠어요?`,
+    "이 정리본은 읽을 수 없는 형식이에요. Word·PDF·TXT로 저장한 정리본을 올려 주세요.",
+  lectureFormat: "강의록은 PDF만 읽을 수 있어요. PDF로 저장한 강의록을 올려 주세요.",
+  tooBig: `정리본이 ${SUMMARY_MAX_MB}MB보다 커서 검사할 수 없어요. 그림을 빼거나 나눠서 저장한 정리본을 올려 주세요.`,
   scanned:
-    "이 강의록에서는 글자를 찾지 못했어요. 스캔한 PDF는 아직 읽지 못해서, 글자를 선택할 수 있는 PDF로 올려 주시면 바로 검사할게요.",
-  other: "이 파일은 읽어 오지 못했어요. 다른 파일로 한 번 더 올려 주시겠어요?",
+    "이 강의록은 글자를 읽을 수 없는 스캔본이에요. 글자가 선택되는 PDF로 올려 주세요.",
+  lectureOther: "이 강의록을 읽어 오지 못했어요. 다른 강의록 PDF로 다시 올려 주세요.",
+  startFailed: "검사를 시작하지 못했어요. 잠시 뒤 검사 시작하기를 다시 눌러 주세요.",
 };
 
 // 강의록은 읽은 글자만 들고 있는다. (File이 아니어야 새로고침 뒤에도 복원할 수 있다)
@@ -209,7 +215,71 @@ export default function CheckPage() {
     }
   }, []);
 
-  /** 정리본을 바꾸면 "목차가 너무 많아요" 안내는 앞 파일 이야기라 지운다. */
+  /**
+   * 업로드 칸이 빈 처음 상태로: 진행 상태·결과·checkId·읽어 둔 강의록 글자·오류를 모두 비운다.
+   * 브라우저에 남은 이전 검사 정보(api.ts)는 resetAll이 지운다. 오늘 남은 횟수와 "횟수 소진" 안내는 남긴다.
+   */
+  function clearScreen() {
+    // 늦게 도착하는 검사 응답·강의록 읽기 결과를 모두 버린다.
+    runSeq.current++;
+    readSeq.current++;
+    if (loginTimer.current) {
+      clearTimeout(loginTimer.current);
+      loginTimer.current = null;
+    }
+    issuesRef.current = new Map();
+    finishedRef.current = false;
+    setRun(null);
+    setStates({});
+    setStart({ kind: "idle" });
+    setAuthExpired(false);
+    setServiceDown(false);
+    setResuming(false);
+    setResumeBlockedUntil(null);
+    setCheckGone(null);
+    setSummaryFile(null);
+    setSummaryName(null);
+    setSummaryError(null);
+    setLecture({ kind: "idle" });
+    setNotice((prev) => (prev?.kind === "tooManySections" ? null : prev));
+  }
+
+  /** "정리본·강의록 다시 올리기": 이전 검사 정보를 지우고 처음 상태로 (결과 화면 "다른 정리본 검사하기"와 같은 초기화) */
+  function resetAll() {
+    resetCheckSession();
+    seenResetMarker.current = getResetMarker();
+    clearScreen();
+  }
+
+  // 다른 화면에서 초기화했으면(결과 화면 "다른 정리본 검사하기") 남아 있던 이 화면도 비운다.
+  // router가 보존해 둔 화면이 다시 보일 때(effect가 다시 돈다)와 뒤로 가기 캐시(pageshow)에서 확인한다.
+  const seenResetMarker = useRef<string | null | undefined>(undefined);
+  const onResetElsewhere = useEffectEvent(() => clearScreen());
+  useEffect(() => {
+    function sync() {
+      const marker = getResetMarker();
+      if (seenResetMarker.current === undefined) {
+        seenResetMarker.current = marker;
+        return;
+      }
+      if (marker !== seenResetMarker.current) {
+        seenResetMarker.current = marker;
+        onResetElsewhere();
+      }
+    }
+    function onPageShow(event: PageTransitionEvent) {
+      if (event.persisted) sync();
+    }
+    sync();
+    window.addEventListener("pageshow", onPageShow);
+    window.addEventListener("popstate", sync);
+    return () => {
+      window.removeEventListener("pageshow", onPageShow);
+      window.removeEventListener("popstate", sync);
+    };
+  }, []);
+
+  /** 정리본을 바꾸면 "단원이 너무 많아요" 안내는 앞 정리본 이야기라 지운다. */
   function clearSectionsNotice() {
     if (quotaNotice?.kind === "tooManySections") setNotice(null);
   }
@@ -280,7 +350,7 @@ export default function CheckPage() {
     } catch (error) {
       // 암호 걸린 PDF·손상된 파일 등은 api.ts가 고른 안내(CheckError)를, 그 밖은 기본 안내를 보여 준다.
       if (seq !== readSeq.current) return;
-      const message = error instanceof CheckError ? error.message : MSG.other;
+      const message = error instanceof CheckError ? error.message : MSG.lectureOther;
       setLecture({ kind: "error", fileName: file.name, message });
     }
   }
@@ -410,7 +480,7 @@ export default function CheckPage() {
       }
       setStart({
         kind: "error",
-        message: error instanceof CheckError ? error.message : MSG.other,
+        message: error instanceof CheckError ? error.message : MSG.startFailed,
       });
     }
   }
@@ -450,7 +520,7 @@ export default function CheckPage() {
       setResumeBlockedUntil(Date.now() + RESUME_COOLDOWN_MS);
       return;
     }
-    if (seq !== runSeq.current) return; // 401·파일 다시 고르기 등으로 그사이 멈춤
+    if (seq !== runSeq.current) return; // 401·정리본·강의록 다시 올리기 등으로 그사이 멈춤
     // 503이 아니면 서비스는 돌아왔다(그 단원만의 실패는 그 단원에 표시된다). 나머지를 이어서 보낸다.
     setResuming(false);
     setResumeBlockedUntil(null);
@@ -489,6 +559,7 @@ export default function CheckPage() {
     saveCheckResult({
       result: mergeResult(target, issuesRef.current),
       failedSections,
+      totalSections: target.sections.length,
     });
     router.push("/results");
   }
@@ -504,35 +575,36 @@ export default function CheckPage() {
 
   if (run) {
     return (
-      <main className="flex flex-1 flex-col bg-surface text-ink">
-        <div className="page-shell">
-          <CheckProgress
-            sections={run.sections}
-            states={states}
-            onRetry={handleRetry}
-            onBack={handleBack}
-            onSkipFailed={() => finish(run)}
-            authExpired={authExpired}
-            onLogin={() => goToLogin()}
-            serviceDown={serviceDown}
-            onResume={() => void handleResume()}
-            resuming={resuming}
-            resumeBlockedUntil={resumeBlockedUntil}
-            checkGone={checkGone}
-          />
-        </div>
-      </main>
+      <AppShell>
+        <main className="flex flex-1 flex-col">
+          <div className="page-shell">
+            <CheckProgress
+              sections={run.sections}
+              states={states}
+              onRetry={handleRetry}
+              onBack={handleBack}
+              onReset={resetAll}
+              onSkipFailed={() => finish(run)}
+              authExpired={authExpired}
+              onLogin={() => goToLogin()}
+              serviceDown={serviceDown}
+              onResume={() => void handleResume()}
+              resuming={resuming}
+              resumeBlockedUntil={resumeBlockedUntil}
+              checkGone={checkGone}
+            />
+          </div>
+        </main>
+      </AppShell>
     );
   }
 
   let lectureStatus: string | null = null;
   if (lecture.kind === "reading") {
     lectureStatus =
-      lecture.total === null
-        ? "읽는 중…"
-        : `읽는 중… ${lecture.done}/${lecture.total}`;
+      lecture.total === null ? "읽는 중…" : `읽는 중… ${lecture.done}/${lecture.total}쪽`;
   } else if (lecture.kind === "ready") {
-    lectureStatus = `${lecture.lecture.numPages}장 · ${lecture.lecture.totalChars.toLocaleString("ko-KR")}자 읽음`;
+    lectureStatus = `${lecture.lecture.numPages}쪽 · 글자 ${lecture.lecture.totalChars.toLocaleString("ko-KR")}자 읽음`;
   }
 
   const starting = start.kind === "starting";
@@ -541,75 +613,84 @@ export default function CheckPage() {
     summaryFile !== null && lecture.kind === "ready" && !starting && !quotaUsedUp;
 
   return (
-    <main className="flex flex-1 flex-col bg-surface text-ink">
-      <div className="page-shell gap-section">
-        <header className="flex flex-col gap-tight">
-          <h1 className="break-keep text-title font-bold tracking-tight sm:text-title-lg">
-            파일 올리기
-          </h1>
-          <p className="break-keep text-body text-muted">
-            정리본과 강의록 PDF를 하나씩 올려 주세요.
-          </p>
-        </header>
+    <AppShell>
+      <main className="flex flex-1 flex-col">
+        <div className="page-shell">
+          <div className="flex w-full max-w-content flex-col gap-section lg:gap-section-lg">
+            <header className="flex flex-col gap-stack">
+              <div className="flex flex-col gap-tight">
+                <h1 className="break-keep text-heading-1 lg:text-heading-1-lg">
+                  정리본과 강의록 올리기
+                </h1>
+                <p className="break-keep text-body text-muted-foreground">
+                  정리본과 강의록 PDF를 하나씩 올려 주세요.
+                </p>
+              </div>
+              {/* 지금 상태 알림 띠: 하루 횟수 소진 · 단원 수 초과 */}
+              <QuotaNotice notice={quotaNotice} />
+            </header>
 
-        <div className="flex flex-col gap-block sm:flex-row">
-          <FileDropZone
-            label="정리본"
-            hint={`Word·PDF·TXT, ${SUMMARY_MAX_MB}MB까지`}
-            accept=".docx,.pdf,.txt"
-            fileName={summaryName}
-            status={summaryFile ? "준비됨" : null}
-            error={summaryError}
-            ready={summaryFile !== null}
-            disabled={starting}
-            onSelect={handleSummary}
-            onClear={clearSummary}
-          />
-          <FileDropZone
-            label="강의록"
-            hint="PDF만"
-            accept=".pdf,application/pdf"
-            fileName={
-              lecture.kind === "idle"
-                ? null
-                : lecture.kind === "ready"
-                  ? lecture.lecture.fileName
-                  : lecture.fileName
-            }
-            status={lectureStatus}
-            error={lecture.kind === "error" ? lecture.message : null}
-            ready={lecture.kind === "ready"}
-            disabled={starting}
-            onSelect={handleLecture}
-            onClear={clearLecture}
-          />
-        </div>
+            <div className="flex flex-col gap-stack sm:flex-row lg:gap-block">
+              <FileDropZone
+                label="정리본"
+                hint={`Word·PDF·TXT, ${SUMMARY_MAX_MB}MB까지`}
+                accept=".docx,.pdf,.txt"
+                fileName={summaryName}
+                status={summaryFile ? "준비됐어요" : null}
+                error={summaryError}
+                ready={summaryFile !== null}
+                disabled={starting}
+                onSelect={handleSummary}
+                onClear={clearSummary}
+              />
+              <FileDropZone
+                label="강의록"
+                hint="PDF만"
+                accept=".pdf,application/pdf"
+                fileName={
+                  lecture.kind === "idle"
+                    ? null
+                    : lecture.kind === "ready"
+                      ? lecture.lecture.fileName
+                      : lecture.fileName
+                }
+                status={lectureStatus}
+                busy={lecture.kind === "reading"}
+                error={lecture.kind === "error" ? lecture.message : null}
+                ready={lecture.kind === "ready"}
+                disabled={starting}
+                onSelect={handleLecture}
+                onClear={clearLecture}
+              />
+            </div>
 
-        <div className="flex flex-col gap-item">
-          <QuotaNotice notice={quotaNotice} />
-          <button
-            type="button"
-            onClick={handleStart}
-            disabled={!canStart}
-            className="btn-primary sm:self-start"
-          >
-            {starting ? "시작하는 중…" : "검사 시작"}
-          </button>
-          {!canStart && !starting && !quotaUsedUp && (
-            <p className="break-keep text-small text-subtle">
-              두 파일이 모두 준비되면 누를 수 있어요.
-            </p>
-          )}
-          <RemainingChecks quota={quota} />
-          <div aria-live="polite">
-            {start.kind === "error" && (
-              <p role="alert" className="break-keep text-small text-danger">
-                {start.message}
-              </p>
-            )}
+            <div className="flex flex-col gap-item">
+              <div aria-live="polite" className="empty:hidden">
+                {start.kind === "error" && <AlertBanner title={start.message} />}
+              </div>
+              <button
+                type="button"
+                onClick={handleStart}
+                disabled={!canStart}
+                aria-busy={starting || undefined}
+                className="btn-primary sm:self-start"
+              >
+                {starting ? (
+                  <Spinner />
+                ) : (
+                  <FileSearch aria-hidden="true" strokeWidth={2} className="size-icon-sm" />
+                )}
+                {starting ? "시작하는 중…" : "검사 시작하기"}
+              </button>
+              {!canStart && !starting && !quotaUsedUp && (
+                <p className="break-keep text-body-sm text-muted-foreground">
+                  정리본과 강의록이 모두 준비되면 누를 수 있어요.
+                </p>
+              )}
+            </div>
           </div>
         </div>
-      </div>
-    </main>
+      </main>
+    </AppShell>
   );
 }
